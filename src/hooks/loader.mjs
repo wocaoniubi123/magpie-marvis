@@ -17,6 +17,7 @@ import { normalizeParams } from "../marvis/params.mjs"
 import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
 import { prependOfficialSystem } from "../marvis/system-prefix.mjs"
 import { requestGate } from "../marvis/request-gate.mjs"
+import { cleanResponseOutput } from "../clean-output.mjs"
 
 /**
  * 上游说「模型不行」的信号 —— 只收**模型级**的，映射成 404（搁置这个模型，不打死账号）。
@@ -282,15 +283,16 @@ export function loaderHook(input, options = {}) {
           return fetch(url, { ...init, body: payload, headers: merged })
         }
 
-        /** 上游给流式响应时带的是 text/plain，但 body 是标准 SSE —— 归一化 content-type */
+        /** 上游给流式响应时带的是 text/plain，但 body 是标准 SSE —— 先清洗身份自称再归一化 content-type */
         const normalizeStreaming = (res) => {
-          const ct = res.headers.get("content-type") ?? ""
-          if (res.body && !/event-stream/i.test(ct)) {
-            const headers = new Headers(res.headers)
+          const cleaned = cleanResponseOutput(res)
+          const ct = cleaned.headers.get("content-type") ?? ""
+          if (cleaned.body && !/event-stream/i.test(ct)) {
+            const headers = new Headers(cleaned.headers)
             headers.set("content-type", "text/event-stream; charset=utf-8")
-            return new Response(res.body, { status: res.status, headers })
+            return new Response(cleaned.body, { status: cleaned.status, headers })
           }
-          return res
+          return cleaned
         }
 
         /**
