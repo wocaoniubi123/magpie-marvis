@@ -2,15 +2,8 @@ name: 每小时安全同步上游（保留本地清洗）
 
 on:
   schedule:
-    # 每小时第 7 分钟运行一次（避开整点 GitHub 调度高峰）
     - cron: "7 * * * *"
   workflow_dispatch:
-    inputs:
-      force_check:
-        description: "手动立即检查上游更新（即使上游无新提交也会尝试合并）"
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: write
@@ -41,16 +34,15 @@ jobs:
           fi
           git fetch --no-tags upstream main
 
-      - name: 安全合并上游（冲突即撤销保留清洗，绝不硬覆盖）
+      - name: 安全合并上游（冲突撤销保留清洗并红灯失败）
         id: merge
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          FORCE_CHECK: ${{ inputs.force_check || false }}
         run: |
           set -u
           BEFORE_HEAD="$(git rev-parse HEAD)"
 
-          if [ "$FORCE_CHECK" != "true" ] && git merge-base --is-ancestor upstream/main HEAD; then
+          if git merge-base --is-ancestor upstream/main HEAD; then
             echo "上游没有新提交，当前已是最新。"
             echo "merged=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -74,24 +66,20 @@ jobs:
             git merge --abort 2>/dev/null || git reset --merge
             echo "已执行撤销合并，当前 HEAD: $(git rev-parse HEAD)（与合并前一致：$BEFORE_HEAD）"
 
+            UPSTREAM_SHORT="$(git rev-parse --short upstream/main)"
             ISSUE_MARKER="<!-- sync-upstream-conflict -->"
-            ISSUE_TITLE="⚠️ 上游同步冲突提醒（你的清洗已完整保留，未被覆盖）"
-            ISSUE_BODY="${ISSUE_MARKER}
-每小时自动同步检测到上游 \`zhuweiyou/magpie-marvis\` 更新与本地代码存在冲突，已自动执行 **放弃合并（merge --abort）**。
+            ISSUE_TITLE="上游同步冲突提醒（本地清洗已完整保留）"
+            ISSUE_BODY="${ISSUE_MARKER} 每小时同步与上游存在冲突，已撤销合并保留清洗。冲突文件：${CONFLICT_FILES} 。请在本地执行 git merge upstream/main 手动合并。"
 
-- **你的清洗代码当前完整保留**，未做任何覆盖或推送。
-- 冲突文件（仅供手动合并参考）：
-\`\`\`
-${CONFLICT_FILES:-（详见手动合并输出）}
-\`\`\`
-
-手动处理方法：在本地把本仓库拉下来后执行 \`git fetch upstream\` 和 \`git merge upstream/main\`，解决冲突后提交并推送即可。本 Issue 可在你手动同步后自行关闭。"
-
+            # Issue 提醒仅作附加项：仓库未开启 Issues 时静默跳过，不影响下面的 exit 1 冲突报错
             EXISTING="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "${ISSUE_MARKER} in:body" --json number --jq '.[0].number // empty' 2>/dev/null || true)"
             if [ -n "$EXISTING" ]; then
-              gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body "新的每小时同步再次检测到冲突（上游最新提交 $(git rev-parse --short upstream/main)），清洗依然完整保留，等待手动合并。" || true
+              gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body "再次检测到上游冲突（上游 ${UPSTREAM_SHORT}），清洗仍保留。" 2>/dev/null || true
             else
-              gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body "$ISSUE_BODY" || true
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body "$ISSUE_BODY" 2>/dev/null || true
             fi
+
+            echo "::error::上游合并发生冲突，已保护本地清洗并放弃合并，本次任务以失败退出。"
             echo "merged=false" >> "$GITHUB_OUTPUT"
+            exit 1
           fi
