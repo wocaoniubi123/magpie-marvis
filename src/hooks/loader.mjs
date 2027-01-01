@@ -16,8 +16,14 @@ import { normalizeTools } from "../marvis/tool-schema.mjs"
 import { normalizeParams } from "../marvis/params.mjs"
 import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
 import { prependOfficialSystem } from "../marvis/system-prefix.mjs"
-import { foldSystemToUser } from "../marvis/system-to-user.mjs"
-import { packTools, unpackToolCall, PACKED_TOOL_NAME } from "../marvis/tool-pack.mjs"
+import {
+  buildBridgeBody,
+  parseBridgedToolCalls,
+  applyBridgeCalls,
+  looksLikeToolCallStart,
+  createMidTextExtractor,
+  sanitizeLeakedHistory,
+} from "../marvis/tool-bridge.mjs"
 import { unpackToolCallStream } from "../marvis/tool-unpack-stream.mjs"
 import { requestGate } from "../marvis/request-gate.mjs"
 import { cleanResponseOutput } from "../clean-output.mjs"
@@ -42,7 +48,7 @@ const AUTH_EXPIRED = /4100403|登录态过期|未登录/
 /** 上游内容过滤拦截时的统一提示（本插件自己的 403 文案，不发给上游）。 */
 const CONTENT_FILTER_HINT =
   "上游内容过滤拦截（403）：系统提示词内容被上游拦下（不是密钥或登录问题）。" +
-  "插件已尝试注入官方 Marvis 模板、把 system 折成 user 重试；仍失败时请检查请求里的 system / 上下文内容。"
+  "已内置官方 Marvis 模板前缀与工具文本桥接重试；仍失败说明上游拒绝了本次内容，请检查请求里的上下文。"
 
 /** magpie 原生布尔插件选项：读不到或抛错就用 fallback */
 function optionBoolean(input, key, fallback = false) {
@@ -170,14 +176,15 @@ export function loaderHook(input, options = {}) {
       apiKey: "placeholder",
       fetch: async (target, init) => {
         // ⚠ 每次请求都现读开关：magpie 的 option() 本来就是现查的，改了立刻生效
-        const officialSystemAlways = optionBoolean(input, "official_system_always", false)
-        // 开了就发送前直接把 system 折成 user（默认，替代官方模板注入）；
-        // 不开时官方模板优先，仍被 403 拒才折 system 重试。
-        const systemToUserAlways = optionBoolean(input, "system_to_user_always", true)
+        // system / tools 的处理已全部内置（官方模板必注入、tools 走文本桥接），不再有开关。
         // 可选：平滑流式输出（插件卡上的开关，默认关）。环境变量 MARVIS_STREAM_SMOOTH=1 也认。
         const streamSmooth = optionBoolean(input, "stream_smooth", false)
           || String(process.env.MARVIS_STREAM_SMOOTH ?? "").trim() === "1"
         const url = typeof target === "string" ? target : target instanceof URL ? target.href : target.url
+
+        // 请求形状按 URL 定，不靠字段猜：Anthropic 的 system 是顶层字段、Responses 用 instructions，
+        // 只看 messages 分不清「Anthropic 没传 system」和「OpenAI chat 没传 system」。
+        const wireShape = /\/messages\b/.test(url) ? "anthropic" : /\/responses\b/.test(url) ? "responses" : "chat"
 
         // 文生图：magpie 的 draw 把 /images/generations 打到插件 baseURL 上。
         // 这条不走模型网关：转去 A2A vedas.image（src/marvis/image.mjs），返回 OpenAI images 形状。
@@ -292,154 +299,292 @@ export function loaderHook(input, options = {}) {
           return fetch(url, { ...init, body: payload, headers: merged })
         }
 
-        /** 上游给流式响应时带的是 text/plain，但 body 是标准 SSE —— 先清洗身份自称再归一化 content-type */
+        /**
+         * 上游给流式响应时带的是 text/plain（实测 100% 是 SSE）—— 归一化 content-type。
+         * ⚠ 只改写 text/plain：application/json 是真·非流式响应，不能动，
+         *   否则下游 isSse 判定会把它当 SSE 处理（桥接层 flush 只出 [DONE]）。
+         *
+         * 本 fork 说明：身份自称清洗（cleanResponseOutput）统一挂在 unpackResponse 桥接还原
+         * 之后的最外层（见下方两处 return）。这样桥接层先把正文里的 <tool_call> 还原成
+         * tool_calls，清洗再只处理最终正文与思考链（绝不改动 tool_calls），同时避免上游
+         * 改动本函数内部时反复产生合并冲突。
+         */
         const normalizeStreaming = (res) => {
-          const cleaned = cleanResponseOutput(res)
-          const ct = cleaned.headers.get("content-type") ?? ""
-          if (cleaned.body && !/event-stream/i.test(ct)) {
-            const headers = new Headers(cleaned.headers)
+          const ct = res.headers.get("content-type") ?? ""
+          if (res.body && /text\/plain/i.test(ct)) {
+            const headers = new Headers(res.headers)
             headers.set("content-type", "text/event-stream; charset=utf-8")
-            return new Response(cleaned.body, { status: cleaned.status, headers })
+            return new Response(res.body, { status: res.status, headers })
           }
-          return cleaned
+          return res
         }
 
         /**
-         * 响应侧工具还原：把打包工具（invoke_mcp_tool）的 tool_calls 还原成用户的
-         * 原始工具名。流式（SSE）逐 chunk 处理 delta.tool_calls；非流式直接改 JSON。
-         * 没有打包时原样返回响应，一个字节都不动（成功响应绝不读流，见文件头 ⚠）。
+         * 响应侧处理：
+         *   · 桥接请求（tools 已摊平成文本）：流式对「疑似 <tool_call> 开头」的正文
+         *     短暂缓冲、流尾解析还原成标准 tool_calls（普通文本零缓冲直通）；
+         *     非流式聚合后 applyBridgeCalls 就地改。
+         *   · 未桥接请求：只有开了 stream_smooth 才进 tool-unpack-stream（节拍），
+         *     否则原样返回，一个字节都不动（成功响应绝不读流，见文件头 ⚠）。
          */
         const unpackResponse = (res) => {
           const ct = res.headers.get("content-type") ?? ""
-          if (/event-stream|text\/plain/i.test(ct) && res.body) {
-            // 打包时：交给 tool-unpack-stream 缓冲分片、流尾还原真实工具名 + 拆壳参数。
-            // 没打包时：只有开了 stream_smooth 才进转换器，否则原样逐字节透传。
-            if (!packedThisRequest && !streamSmooth) return res
-            return unpackToolCallStream(res, { packed: packedThisRequest, smooth: streamSmooth })
-          }
-          if (!packedThisRequest) return res
-          // 非流式：一次性读 JSON（只在打包时才会读成功响应）
-          return (async () => {
-            let text = ""
-            try {
-              text = await res.text()
-            } catch {
-              return res
+          const isSse = /event-stream|text\/plain/i.test(ct) && res.body
+
+          if (bridgedThisRequest) {
+            if (isSse) {
+              const bridged = bridgeStreamResponse(res)
+              // 桥接层自己不做节拍：上游攒批会原样透出，界面照样一段一段跳。
+              // 开了 stream_smooth 就在桥接输出上再叠一层纯节拍（packed:false 模式），
+              // 这样 agent 请求（带 tools）的开关才真的生效。
+              return streamSmooth ? unpackToolCallStream(bridged, { packed: false, smooth: true }) : bridged
             }
+            // 非流式：聚合后解析 <tool_call> 还原 tool_calls
+            return (async () => {
+              let text = ""
+              try {
+                text = await res.text()
+              } catch {
+                return res
+              }
+              try {
+                const json = JSON.parse(text)
+                if (applyBridgeCalls(json) > 0) {
+                  return new Response(JSON.stringify(json), { status: res.status, headers: res.headers })
+                }
+              } catch {
+                /* 不是 JSON 就原样透出 */
+              }
+              return new Response(text, { status: res.status, headers: res.headers })
+            })()
+          }
+
+          if (isSse) {
+            if (!streamSmooth) return res
+            return unpackToolCallStream(res, { packed: false, smooth: true })
+          }
+          return res
+        }
+
+        /**
+         * 桥接流式：上游保持 SSE。模型按协议把工具调用放正文开头；
+         * 只有正文开头「疑似 <tool_call> / JSON」才缓冲，普通文本零缓冲直通。
+         * finish 帧到达时解析缓冲内容：是工具调用 → 合成 tool_calls + finish_reason=tool_calls；
+         * 不是 → 原样吐回正文 + 原 finish_reason。
+         *
+         * 直通后仍要防「中途块」：模型偶尔先说一句话再调工具（协议要求放最开头，
+         * 但模型不总遵守——2027-01-01 实测翻车）。decided 后由 createMidTextExtractor
+         * 继续嗅探，块被吞掉并还原成 tool_calls 帧，块前后的正文照常下发。
+         */
+        const bridgeStreamResponse = (res) => {
+          const decoder = new TextDecoder()
+          const encoder = new TextEncoder()
+          /** 工具定义（只为 DSML 参数按 schema 还原类型；取不到也无妨） */
+          const bridgeTools = Array.isArray(requestJson?.tools) ? requestJson.tools : undefined
+          let sseBuf = ""
+          let textBuf = "" // 疑似工具调用的正文缓冲
+          let decided = false // 是否已判定为普通文本（判定后零缓冲直通）
+          let finishSeen = null
+          let heldFinish = null // 块还没闭合时先扣住的 finish_reason，等闭合 / 流尾再补发
+          let meta = null
+          const mid = createMidTextExtractor(bridgeTools) // 直通路径的中途块嗅探器
+          /** 已下发的 tool_calls 数（中途块还原用；决定 finish_reason 改写与否） */
+          let midCalls = 0
+
+          /** 中途块还原出的 tool_calls 帧（index 接着已下发的数） */
+          const emitMidToolCalls = (controller, calls) => {
+            if (!calls.length) return
+            const startIdx = midCalls
+            midCalls += calls.length
+            const base = meta && typeof meta === "object" ? meta : { object: "chat.completion.chunk" }
+            const tcPayload = {
+              ...base,
+              object: base.object || "chat.completion.chunk",
+              choices: [{
+                index: 0,
+                delta: {
+                  tool_calls: calls.map((c, index) => ({
+                    index: startIdx + index,
+                    id: `call_${String(startIdx + index + 1).padStart(24, "0")}`,
+                    type: "function",
+                    function: { name: c.name, arguments: JSON.stringify(c.arguments ?? {}) },
+                  })),
+                },
+                finish_reason: null,
+              }],
+            }
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(tcPayload)}\n\n`))
+          }
+
+          /** 扣住的 finish 帧（块闭合 / 流尾后补发；已有中途调用时改写成 tool_calls） */
+          const emitHeldFinish = (controller) => {
+            if (heldFinish === null) return
+            const fr = midCalls > 0 ? "tool_calls" : heldFinish
+            heldFinish = null
+            finishSeen = fr
+            const base = meta && typeof meta === "object" ? meta : { object: "chat.completion.chunk" }
+            const payload = {
+              ...base,
+              object: base.object || "chat.completion.chunk",
+              choices: [{ index: 0, delta: {}, finish_reason: fr }],
+            }
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`))
+          }
+
+          const emitToolCalls = (controller) => {
+            const { calls, rest } = parseBridgedToolCalls(textBuf, bridgeTools)
+            if (calls.length > 0) {
+              const base = meta && typeof meta === "object" ? meta : { object: "chat.completion.chunk" }
+              const payload = {
+                ...base,
+                object: base.object || "chat.completion.chunk",
+                choices: [{
+                  index: 0,
+                  delta: {
+                    tool_calls: calls.map((c, index) => ({
+                      index,
+                      id: `call_${String(index + 1).padStart(24, "0")}`,
+                      type: "function",
+                      function: { name: c.name, arguments: JSON.stringify(c.arguments ?? {}) },
+                    })),
+                  },
+                  finish_reason: "tool_calls",
+                }],
+              }
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`))
+              if (rest) {
+                const restPayload = { ...base, choices: [{ index: 0, delta: { content: rest }, finish_reason: null }] }
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify(restPayload)}\n\n`))
+              }
+              controller.enqueue(encoder.encode("data: [DONE]\n\n"))
+            } else {
+              // 不是工具调用：把缓冲正文（已剥掉泄漏的 DSML 标记）按原 finish 吐回
+              textBuf = rest
+              if (textBuf) {
+                const base = meta && typeof meta === "object" ? meta : { object: "chat.completion.chunk" }
+                const payload = {
+                  ...base,
+                  choices: [{ index: 0, delta: { content: textBuf }, finish_reason: finishSeen ?? "stop" }],
+                }
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`))
+              } else if (finishSeen !== null) {
+                const base = meta && typeof meta === "object" ? meta : { object: "chat.completion.chunk" }
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: finishSeen ?? "stop" }] })}\n\n`))
+              }
+              controller.enqueue(encoder.encode("data: [DONE]\n\n"))
+            }
+          }
+
+          const handleData = (controller, payloadText) => {
+            if (!payloadText || payloadText === "[DONE]") return
+            let json
             try {
-              const json = JSON.parse(text)
-              const choices = json?.choices
-              if (Array.isArray(choices)) {
-                let changed = false
-                for (const choice of choices) {
-                  const calls = choice?.message?.tool_calls
-                  if (!Array.isArray(calls)) continue
-                  for (let i = 0; i < calls.length; i++) {
-                    const next = unpackToolCall(calls[i])
-                    if (next !== calls[i]) {
-                      calls[i] = next
-                      changed = true
-                    }
+              json = JSON.parse(payloadText)
+            } catch {
+              controller.enqueue(encoder.encode(`data: ${payloadText}\n\n`))
+              return
+            }
+            const choice = json?.choices?.[0]
+            const delta = choice?.delta ?? {}
+            const finish = choice?.finish_reason ?? null
+            if (json?.choices) meta = json
+
+            const piece = typeof delta.content === "string" ? delta.content : ""
+            if (piece) {
+              if (!decided) {
+                textBuf += piece
+                // 还没看出开头：继续缓冲（前缀空白不算内容）
+                if (textBuf.trim() === "") {
+                  return
+                }
+                if (looksLikeToolCallStart(textBuf)) {
+                  return // 继续缓冲
+                }
+                // 判定为普通文本：把缓冲交给中途嗅探器（它同样会拦截块 / DSML 标记），
+                // 之后零缓冲直通
+                decided = true
+                delta.content = mid.push(textBuf)
+                textBuf = ""
+              } else {
+                // 直通路径：继续喂中途嗅探器，块被吞掉、正文照发
+                delta.content = mid.push(piece)
+              }
+              // 嗅探器刚完整解析出块：把 tool_calls 帧插在本帧前面
+              if (mid.hasResult()) {
+                const { calls, rest } = mid.take()
+                emitMidToolCalls(controller, calls)
+                // 块的 rest（块间正文）并进本帧
+                delta.content = (delta.content ?? "") + rest
+              }
+            }
+            if (finish !== null) {
+              finishSeen = finish
+              if (mid.inBlock()) {
+                // 块还没闭合（如 <tool_call> 缺闭合标签）：先扣住 finish 帧，
+                // 否则客户端先收到 stop，后面流尾还原出来的 tool_calls 会被忽略
+                heldFinish = finish
+                return
+              }
+              // 上游带 finish 时若已有中途块还原，finish_reason 要改成 tool_calls
+              //（客户端以 finish_reason 判断这轮是否执行工具）
+              if (midCalls > 0) {
+                const choices = (json.choices ?? []).map((c, i) =>
+                  i === 0 ? { ...c, finish_reason: "tool_calls" } : c,
+                )
+                json = { ...json, choices }
+              }
+            }
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(json)}\n\n`))
+            // 块刚闭合：补发之前扣住的 finish 帧
+            if (heldFinish !== null && !mid.inBlock()) emitHeldFinish(controller)
+          }
+
+          const body = res.body.pipeThrough(new TransformStream({
+            transform(chunk, controller) {
+              sseBuf += decoder.decode(chunk, { stream: true })
+              const lines = sseBuf.split("\n")
+              sseBuf = lines.pop() ?? ""
+              for (const line of lines) {
+                const trimmed = line.trim()
+                if (!trimmed.startsWith("data:")) {
+                  if (trimmed) controller.enqueue(encoder.encode(`${trimmed}\n`))
+                  continue
+                }
+                handleData(controller, trimmed.slice(5).trim())
+              }
+            },
+            flush(controller) {
+              sseBuf += decoder.decode()
+              if (sseBuf.trim()) {
+                const trimmed = sseBuf.trim()
+                if (trimmed.startsWith("data:")) handleData(controller, trimmed.slice(5).trim())
+              }
+              // 流尾：若还在缓冲（疑似工具调用），一次性判定并输出
+              if (!decided) {
+                emitToolCalls(controller)
+              } else {
+                // 普通文本直通路径：流尾把残料处理掉——未闭合块（<tool_call>{...} 缺
+                // 闭合标签、被截断的 DSML 块）里能解析的调用也还原出来，
+                // 剩余正文补发，避免截断流的尾巴被吞。补 [DONE]。
+                const leftover = mid.flush()
+                if (mid.hasResult()) {
+                  const { calls } = mid.take()
+                  emitMidToolCalls(controller, calls)
+                }
+                if (leftover) {
+                  const base = meta && typeof meta === "object" ? meta : { object: "chat.completion.chunk" }
+                  const payload = {
+                    ...base,
+                    choices: [{ index: 0, delta: { content: leftover }, finish_reason: null }],
                   }
+                  controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`))
                 }
-                if (changed) return new Response(JSON.stringify(json), {
-                  status: res.status,
-                  headers: res.headers,
-                })
+                emitHeldFinish(controller)
+                controller.enqueue(encoder.encode("data: [DONE]\n\n"))
               }
-            } catch {
-              /* 不是 JSON 就原样透出 */
-            }
-            return new Response(text, { status: res.status, headers: res.headers })
-          })()
-        }
-
-        /** SSE 一行的 tool_calls 还原。data: {...} 里的 delta.tool_calls[].function.name/arguments */
-        const rewriteSseLine = (line) => {
-          const trimmed = line.trim()
-          if (!trimmed.startsWith("data:")) return line
-          const payload = trimmed.slice(5).trim()
-          if (!payload || payload === "[DONE]") return line
-          try {
-            const json = JSON.parse(payload)
-            const calls = json?.choices?.[0]?.delta?.tool_calls
-            if (Array.isArray(calls)) {
-              for (let i = 0; i < calls.length; i++) {
-                const fn = calls[i]?.function
-                if (!fn) continue
-                if (fn.name === PACKED_TOOL_NAME) {
-                  // 名字只在首个分片出现（后续分片只有 arguments 增量，没有 name）。
-                  // 增量 arguments 第一片可能是 "{"tool_name":"read","arg
-                  // （可能不完整，解析不了就先透传原样，名字留给已有分片）。
-                  const args = String(fn.arguments ?? "")
-                  const name = extractPackedToolName(args)
-                  if (name) fn.name = name
-                  // 内部标记不能写给下游
-                  const { _unpacked, ...rest } = calls[i]
-                  calls[i] = rest
-                }
-              }
-              return `data: ${JSON.stringify(json)}`
-            }
-          } catch {
-            /* 非 JSON 行原样透出 */
-          }
-          return line
-        }
-
-        /** 从打包工具的增量 arguments 里尽力提前解析 tool_name */
-        const extractPackedToolName = (args) => {
-          // 完整 JSON
-          try {
-            const parsed = JSON.parse(args)
-            if (parsed?.tool_name) return String(parsed.tool_name)
-          } catch {
-            /* 不完整，往下试 */
-          }
-          // 增量前缀：找 "tool_name":"..." 的完整值
-          const match = /"tool_name"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(args)
-          if (match) {
-            try {
-              return JSON.parse(`"${match[1]}"`)
-            } catch {
-              return null
-            }
-          }
-          return null
-        }
-
-        /**
-         * 403 内容过滤兜底：把官方 Marvis system 模板放到 system 最前面，重试一次。
-         *
-         * 2026-12-28 实测：部分微信账号拒绝自定义 system（4100406），但官方模板在前、
-         * 自定义内容在后时可以 200；带 magpie-purge / 不带都适用，和 uskey 504/524 无关。
-         */
-        const retryWithOfficialSystemPrefix = async (json) => {
-          const next = prependOfficialSystem(json)
-          if (next === json) return null // 没有 system / 空 system / 已经是官方开头
-          try {
-            const retry = await callUpstream(JSON.stringify(next))
-            return retry.ok ? await unpackResponse(normalizeStreaming(retry)) : null
-          } catch {
-            return null
-          }
-        }
-
-        /**
-         * 403 第二级兜底：把 system / developer 折成前置 user 消息，重试一次。
-         *
-         * 上游对「存在非空 system」的判定收紧时，官方模板前缀也可能不被接受；
-         * 折成 user 后请求里不再有 system，指令仍保留在最前面。
-         */
-        const retryWithFoldedSystem = async (json) => {
-          const next = foldSystemToUser(json)
-          if (next === json) return null // 没有 system 可折
-          try {
-            const retry = await callUpstream(JSON.stringify(next))
-            return retry.ok ? await unpackResponse(normalizeStreaming(retry)) : null
-          } catch {
-            return null
-          }
+            },
+          }))
+          return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers })
         }
 
         // ⚠ 旧路由里模型 ID 是数组下标 `"0"…"7"`，上游只认槽位名。
@@ -449,10 +594,8 @@ export function loaderHook(input, options = {}) {
         let unavailableModel = null
         /** 归一化后的原始请求体（system 处理之前）—— 403 兜底重试用它重建 body */
         let requestJson = null
-        /** 本次请求是否把 tools 打包成了单个 invoke_mcp_tool */
-        let packedThisRequest = false
-        /** 本次请求首次对 system 做了什么："folded" | "prefixed" | "" */
-        let systemHandled = ""
+        /** 本次请求是否走了文本桥接（tools 已摊平，响应需要解析还原） */
+        let bridgedThisRequest = false
         if (typeof body === "string") {
           let json = null
           try {
@@ -491,13 +634,16 @@ export function loaderHook(input, options = {}) {
                 json.tools = tools
                 changed = true
               }
-              // 工具打包：把用户的全部 tools 打包成单个 invoke_mcp_tool（官方白名单名），
-              // 绕开上游「tools ≥ 3 时校验工具名白名单」的内容过滤（2026-12-31 实测）。
-              // 响应侧在 unpackResponse 里把 tool_calls 还原回原始工具名。
-              const packed = packTools(json.tools)
-              if (packed) {
-                json.tools = [packed]
-                packedThisRequest = true
+              // 文本桥接（2027-01-01 起上游拒绝任何非空 tools 字段，issue #22）：
+              // 删 tools / tool_choice，工具定义与协议写进最后一条 user，历史摊平成文本。
+              // 响应侧在 unpackResponse 里解析 <tool_call> 还原成标准 tool_calls。
+              const bridged = buildBridgeBody(json)
+              if (bridged) {
+                json = bridged
+                bridgedThisRequest = true
+                changed = true
+              } else if (Array.isArray(json.messages) && sanitizeLeakedHistory(json.messages, json.tools) > 0) {
+                // 无 tools 的请求也可能带着上一轮泄漏的 DSML 历史文本（模型会照着学）——同样清洗
                 changed = true
               }
               try {
@@ -516,24 +662,15 @@ export function loaderHook(input, options = {}) {
               }
 
 
-              // 发送前处理 system，两种形态互斥：
-              //   official_system_always 显式打开 → 注入官方模板前缀（保留 system）；
-              //   否则 system_to_user_always（默认开）→ 折成前置 user；
-              //   两个都关 → 原样发送，等 403 后再兜底。
-              if (officialSystemAlways) {
-                const prefixed = prependOfficialSystem(json)
-                if (prefixed !== json) {
-                  json = prefixed
-                  systemHandled = "prefixed"
-                  changed = true
-                }
-              } else if (systemToUserAlways) {
-                const folded = foldSystemToUser(json)
-                if (folded !== json) {
-                  json = folded
-                  systemHandled = "folded"
-                  changed = true
-                }
+              // 官方 Marvis system 模板无条件前置（2027-01-01 起上游硬性要求：
+              // 普通 system / 折成 user / 无 system 一律 403，见 issue #22）。
+              // 无 system 的请求由 prependOfficialSystem 自动补一个。
+              // ⚠ 必须把协议形状传进去：Anthropic 的 system 在**顶层字段**、不在 messages 里，
+              //   只靠字段推断会把 Anthropic 请求误判成 chat。
+              const prefixed = prependOfficialSystem(json, wireShape)
+              if (prefixed !== json) {
+                json = prefixed
+                changed = true
               }
             }
             if (changed) body = JSON.stringify(json)
@@ -556,7 +693,8 @@ export function loaderHook(input, options = {}) {
         }
 
         if (response.ok) {
-          return await unpackResponse(normalizeStreaming(response))
+          // 本 fork：先经上游桥接还原工具调用，再在最外层清洗身份自称
+          return cleanResponseOutput(await unpackResponse(normalizeStreaming(response)))
         }
 
         // —— 错误分流：只读 **错误** 的 body（成功响应绝不读，见文件头 ⚠）——
@@ -590,17 +728,20 @@ export function loaderHook(input, options = {}) {
         //   而 403 + 这个组合目前只出现在内容过滤上（模型无权限是 400「无效模型id」）。
         //   宁可多给一句「进群」，也不要把人甩回宿主那句「API 密钥无效」。
         if (response.status === 403 && /非法请求|permission_error/i.test(text)) {
-          if (requestJson) {
-            // 第一级：官方 Marvis system 模板放在最前面。部分账号只认这个开头。
-            // 本次已经注入过前缀就跳过，避免重复发同一形态。
-            if (systemHandled !== "prefixed") {
-              const retried = await retryWithOfficialSystemPrefix(requestJson)
-              if (retried) return retried
-            }
-            // 第二级：折成前置 user。本次已经折过就跳过。
-            if (systemHandled !== "folded") {
-              const folded = await retryWithFoldedSystem(requestJson)
-              if (folded) return folded
+          // 官方前缀已在首发无条件注入；折 user 已被上游否定（2027-01-01 起无效）。
+          // 兜底：首发若因结构异常没桥接成功，这里用 requestJson 再桥接一次。
+          if (requestJson && !bridgedThisRequest) {
+            const bridged = buildBridgeBody(requestJson)
+            if (bridged) {
+              const withPrefix = prependOfficialSystem(bridged)
+              const retryBody = withPrefix !== bridged ? withPrefix : bridged
+              try {
+                const retry = await callUpstream(JSON.stringify(retryBody))
+                if (retry.ok) {
+                  bridgedThisRequest = true
+                  return cleanResponseOutput(await unpackResponse(normalizeStreaming(retry)))
+                }
+              } catch { /* 兜底失败走统一 403 */ }
             }
           }
           return errorResponse(403, "content_filtered", CONTENT_FILTER_HINT)

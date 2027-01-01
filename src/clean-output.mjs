@@ -289,6 +289,12 @@ export function cleanResponseOutput(response) {
           cleanDelta(choice.delta, idx)
         }
       }
+      // 携带 finish_reason 的收尾帧到达时，先把缓冲里暂扣的尾字排在它前面发出，
+      // 保证下游严格按「先收齐正文 delta → 再收 finish_reason → 最后 [DONE]」顺序处理。
+      const hasFinish = frame.choices.some((choice) => choice && choice.finish_reason != null)
+      if (hasFinish) {
+        return flushBuffersToSse(lastFrameRef.value) + `data: ${JSON.stringify(frame)}\n\n`
+      }
       return `data: ${JSON.stringify(frame)}\n\n`
     }
     return stripped + "\n"

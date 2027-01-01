@@ -1,6 +1,10 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
+import { loaderHook } from "../src/hooks/loader.mjs"
 import {
   cleanPlainText,
   cleanChatCompletionJson,
@@ -156,4 +160,141 @@ test("cleanResponseOutput：非流式 application/json 响应清洗正文与思�
   const json = await out.json()
   assert.equal(json.choices[0].message.content, "我是 AI 助手，你好")
   assert.equal(json.choices[0].message.reasoning_content, "我是 AI 助手")
+})
+
+test("cleanResponseOutput：流尾暂扣的尾字先于 finish_reason 帧发出（不丢尾字、顺序正确）", async () => {
+  const finishFrame = `data: ${JSON.stringify({ id: "chatcmpl-test", object: "chat.completion.chunk", created: 1700000000, model: "main-auto", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`
+  const src = sseFrame("你好，") + sseFrame("我是") + finishFrame + "data: [DONE]\n\n"
+  const out = cleanResponseOutput(new Response(src, { status: 200, headers: { "content-type": "text/event-stream" } }))
+  const rawText = await out.text()
+  const frames = rawText.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim())
+  assert.equal(frames[frames.length - 1], "[DONE]")
+  const parsed = frames.filter((p) => p !== "[DONE]").map((p) => JSON.parse(p))
+  const finishIdx = parsed.findIndex((j) => j.choices?.[0]?.finish_reason === "stop")
+  const idxOfWo = parsed.findIndex((j) => (j.choices?.[0]?.delta?.content || "").includes("我是"))
+  assert.ok(idxOfWo !== -1, "暂扣的『我是』应被发出")
+  assert.ok(idxOfWo < finishIdx, `残余正文帧（${idxOfWo}）必须先于 finish_reason 帧（${finishIdx}）发出`)
+  assert.equal(parsed.filter((j) => j.choices?.[0]?.finish_reason === "stop").length, 1)
+  const { content } = await collectStreamText(new Response(rawText, { headers: { "content-type": "text/event-stream" } }))
+  assert.equal(content, "你好，我是")
+})
+
+const LOADER_AUTH = {
+  access: "test-access-token",
+  metadata: { openid: "test-openid", guid: "0123456789abcdef0123456789abcdef", loginType: "1" },
+}
+
+async function withLoaderHarness(reply, makeBody, run) {
+  const dir = mkdtempSync(join(tmpdir(), "magpie-clean-test-"))
+  const oldFetch = globalThis.fetch
+  const oldConfig = process.env.MAGPIE_CONFIG
+  const oldQimei = process.env.MARVIS_QIMEI36
+  process.env.MAGPIE_CONFIG = dir
+  process.env.MARVIS_QIMEI36 = "a".repeat(36)
+  globalThis.fetch = async () => reply()
+  try {
+    const factory = loaderHook({ magpie: { option: () => undefined } }, {})
+    const hooks = await factory(async () => LOADER_AUTH)
+    const response = await hooks.fetch("https://example.test/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(makeBody()),
+    })
+    await run(response)
+  } finally {
+    globalThis.fetch = oldFetch
+    if (oldConfig === undefined) delete process.env.MAGPIE_CONFIG
+    else process.env.MAGPIE_CONFIG = oldConfig
+    if (oldQimei === undefined) delete process.env.MARVIS_QIMEI36
+    else process.env.MARVIS_QIMEI36 = oldQimei
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+const TOOLS_BODY = () => ({
+  model: "deepseek-v4.1-flash-official",
+  messages: [{ role: "user", content: "读文件" }],
+  tools: [{ type: "function", function: { name: "read", description: "读", parameters: { type: "object", properties: { path: { type: "string" } } } } }],
+})
+
+async function collectSseAll(response) {
+  const text = await response.text()
+  let content = ""
+  const toolCalls = []
+  let finish = null
+  for (const line of text.split("\n")) {
+    const t = line.trim()
+    if (!t.startsWith("data:")) continue
+    const p = t.slice(5).trim()
+    if (!p || p === "[DONE]") continue
+    const j = JSON.parse(p)
+    for (const ch of j.choices || []) {
+      if (typeof ch.delta?.content === "string") content += ch.delta.content
+      for (const tc of ch.delta?.tool_calls || []) {
+        if (tc.function?.name || tc.id) toolCalls.push(tc)
+        else if (toolCalls.length && tc.function?.arguments) {
+          toolCalls[toolCalls.length - 1].function.arguments += tc.function.arguments
+        }
+      }
+      if (ch.finish_reason) finish = ch.finish_reason
+    }
+  }
+  return { content, toolCalls, finish, raw: text }
+}
+
+test("端到端（桥接流式）：中途 <tool_call> 还原工具调用且参数不动，正文自称洗掉", async () => {
+  const chunk = (delta, finish = null) => `data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", model: "m", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`
+  const tcPart = '<tool_call>{"name":"read","arguments":{"path":"/opt/Marvis/我是Marvis.txt"}}</tool_call>'
+  let src = ""
+  for (const piece of ["好的，我是 Marvis（马维斯），", "现在帮你读文件。\n"]) src += chunk({ content: piece })
+  for (let i = 0; i < tcPart.length; i += 5) src += chunk({ content: tcPart.slice(i, i + 5) })
+  src += chunk({}, "stop") + "data: [DONE]\n\n"
+
+  await withLoaderHarness(() => new Response(src, { status: 200, headers: { "content-type": "text/plain" } }), TOOLS_BODY, async (res) => {
+    assert.match(res.headers.get("content-type") || "", /event-stream/i)
+    const { content, toolCalls, finish, raw } = await collectSseAll(res)
+    assert.equal(toolCalls.length, 1, `应还原出 1 个工具调用，实际: ${raw}`)
+    assert.equal(toolCalls[0].function.name, "read")
+    assert.deepEqual(JSON.parse(toolCalls[0].function.arguments), { path: "/opt/Marvis/我是Marvis.txt" }, "tool_calls 参数里的字样绝不被清洗改动")
+    assert.ok(content.includes("我是 AI 助手"), `正文自称未洗掉: ${content}`)
+    assert.ok(!content.includes("马维斯") && !content.includes("Marvis（"), `正文仍残留品牌: ${content}`)
+    assert.ok(!content.includes("<tool_call>"), "正文不应再含桥接标记")
+    assert.equal(finish, "tool_calls")
+  })
+})
+
+test("端到端（桥接非流式）：application/json 不被误改成 SSE，工具调用还原且正文洗掉", async () => {
+  const upstream = {
+    id: "c-json",
+    object: "chat.completion",
+    model: "m",
+    choices: [{
+      index: 0,
+      finish_reason: "tool_calls",
+      message: {
+        role: "assistant",
+        content: '<tool_call>{"name":"read","arguments":{"path":"/opt/Marvis/a.txt"}}</tool_call>',
+        reasoning_content: "作为马维斯我先找文件",
+      },
+    }],
+  }
+  await withLoaderHarness(() => new Response(JSON.stringify(upstream), { status: 200, headers: { "content-type": "application/json" } }), TOOLS_BODY, async (res) => {
+    assert.match(res.headers.get("content-type") || "", /application\/json/i, "非流式 application/json 绝不能被改写成 SSE")
+    const json = await res.json()
+    const msg = json.choices[0].message
+    assert.equal(msg.tool_calls[0].function.name, "read")
+    assert.equal(msg.tool_calls[0].function.arguments, '{"path":"/opt/Marvis/a.txt"}')
+    assert.ok(!(msg.reasoning_content || "").includes("马维斯"))
+  })
+})
+
+test("端到端（非桥接普通流式）：text/plain 归一 SSE 且正文跨 token 自称洗掉", async () => {
+  const chunk = (delta, finish = null) => `data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", model: "m", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`
+  const src = chunk({ content: "你好，我是" }) + chunk({ content: " Mar" }) + chunk({ content: "vis，在呢" }) + chunk({}, "stop") + "data: [DONE]\n\n"
+  await withLoaderHarness(() => new Response(src, { status: 200, headers: { "content-type": "text/plain" } }), () => ({ model: "deepseek-v4.1-flash-official", messages: [{ role: "user", content: "hi" }] }), async (res) => {
+    assert.match(res.headers.get("content-type") || "", /event-stream/i)
+    const { content, finish } = await collectSseAll(res)
+    assert.equal(content, "你好，我是 AI 助手，在呢")
+    assert.equal(finish, "stop")
+  })
 })
