@@ -39,12 +39,12 @@ function normalizedMime(bytes, declared = "") {
 function decodeBase64(input) {
   const compact = String(input ?? "").replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/")
   if (!compact || !/^[A-Za-z0-9+/]*={0,2}$/.test(compact)) fail("裸 base64 图片格式无效；请改用完整的 data:image/...;base64,...。")
-  if (compact.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4 + 4) fail("图片超过 20 MiB 上限，未发往 Marvis。")
+  if (compact.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4 + 4) fail("图片超过 20 MiB 上限，未发往模型服务。")
   const unpadded = compact.replace(/=+$/, "")
   if (unpadded.length % 4 === 1) fail("裸 base64 图片长度无效；请改用完整的 data URI。")
   const padded = unpadded + "=".repeat((4 - (unpadded.length % 4)) % 4)
   const bytes = Buffer.from(padded, "base64")
-  if (!bytes.length || bytes.length > MAX_IMAGE_BYTES) fail("图片为空或超过 20 MiB 上限，未发往 Marvis。")
+  if (!bytes.length || bytes.length > MAX_IMAGE_BYTES) fail("图片为空或超过 20 MiB 上限，未发往模型服务。")
   return bytes
 }
 
@@ -67,7 +67,7 @@ async function readLimited(response) {
     total += chunk.length
     if (total > MAX_IMAGE_BYTES) {
       await reader.cancel().catch(() => {})
-      fail("远程图片超过 20 MiB 上限，未发往 Marvis。")
+      fail("远程图片超过 20 MiB 上限，未发往模型服务。")
     }
     chunks.push(chunk)
   }
@@ -99,12 +99,12 @@ function isPrivateIp(ip) {
 }
 
 async function assertPublicHttpUrl(parsed, lookupImpl) {
-  if (parsed.username || parsed.password) fail("图片 URL 不允许携带账号信息，未发往 Marvis。")
+  if (parsed.username || parsed.password) fail("图片 URL 不允许携带账号信息，未发往模型服务。")
   const host = parsed.hostname.replace(/^\[|\]$/g, "")
 
   // 字面 IP：SSRF 面最大，一条都不放。
   if (isIP(host)) {
-    if (isPrivateIp(host)) fail("图片地址指向本机 / 内网 / 保留地址，已拦截，未发往 Marvis。")
+    if (isPrivateIp(host)) fail("图片地址指向本机 / 内网 / 保留地址，已拦截，未发往模型服务。")
     return
   }
 
@@ -112,10 +112,10 @@ async function assertPublicHttpUrl(parsed, lookupImpl) {
   try {
     records = await lookupImpl(host, { all: true, verbatim: true })
   } catch {
-    fail("图片域名无法解析，未发往 Marvis。")
+    fail("图片域名无法解析，未发往模型服务。")
   }
   const resolved = records || []
-  if (!resolved.length) fail("图片域名没有可用解析结果，未发往 Marvis。")
+  if (!resolved.length) fail("图片域名没有可用解析结果，未发往模型服务。")
 
   // ⚠ 域名解析里**混进保留地址不整体拒**（issue #34）：开了 DNS 过滤 / sinkhole 的机器上，
   //   同一域名常见「N 条公网 + 若干条 0.0.0.0」，逐条否决会把完全正常的外链图一起拦掉
@@ -125,15 +125,15 @@ async function assertPublicHttpUrl(parsed, lookupImpl) {
   // 残余风险：严格防 DNS rebinding 需要连接层固定已校验地址，当前实现不覆盖，在此明示。
   const publicRecords = resolved.filter((record) => !isPrivateIp(record.address))
   if (!publicRecords.length) {
-    fail("图片地址指向本机 / 内网 / 保留地址，已拦截，未发往 Marvis。")
+    fail("图片地址指向本机 / 内网 / 保留地址，已拦截，未发往模型服务。")
   }
 }
 
 function normalizeDataUri(url) {
   const comma = url.indexOf(",")
-  if (comma < 0) fail("data URI 缺少数据段，未发往 Marvis。")
+  if (comma < 0) fail("data URI 缺少数据段，未发往模型服务。")
   const header = url.slice(5, comma)
-  if (!/;base64/i.test(header)) fail("只支持 base64 形态的 data:image URI，未发往 Marvis。")
+  if (!/;base64/i.test(header)) fail("只支持 base64 形态的 data:image URI，未发往模型服务。")
   const declared = header.split(";")[0]
   return base64DataUri(url.slice(comma + 1), declared)
 }
@@ -143,9 +143,9 @@ async function downloadDataUri(url, fetchImpl, lookupImpl = defaultLookup) {
   try {
     parsed = new URL(url)
   } catch {
-    fail("图片 URL 无效，未发往 Marvis。")
+    fail("图片 URL 无效，未发往模型服务。")
   }
-  if (!["http:", "https:"].includes(parsed.protocol)) fail("图片 URL 只支持 http / https，未发往 Marvis。")
+  if (!["http:", "https:"].includes(parsed.protocol)) fail("图片 URL 只支持 http / https，未发往模型服务。")
   await assertPublicHttpUrl(parsed, lookupImpl)
 
   let response
@@ -153,27 +153,27 @@ async function downloadDataUri(url, fetchImpl, lookupImpl = defaultLookup) {
     // 不跟随重定向：公网 URL 跳到内网是常见 SSRF 路径，直接拒绝。
     response = await fetchImpl(parsed.href, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS), redirect: "error" })
   } catch {
-    fail("远程图片下载失败、超时或发生重定向，未发往 Marvis。")
+    fail("远程图片下载失败、超时或发生重定向，未发往模型服务。")
   }
-  if (!response.ok) fail(`远程图片下载失败（HTTP ${response.status}），未发往 Marvis。`)
+  if (!response.ok) fail(`远程图片下载失败（HTTP ${response.status}），未发往模型服务。`)
   const declaredLength = Number(response.headers.get("content-length") ?? 0)
-  if (declaredLength > MAX_IMAGE_BYTES) fail("远程图片超过 20 MiB 上限，未发往 Marvis。")
+  if (declaredLength > MAX_IMAGE_BYTES) fail("远程图片超过 20 MiB 上限，未发往模型服务。")
   let bytes
   try {
     bytes = await readLimited(response)
   } catch (err) {
     if (err instanceof InvalidImageError) throw err
-    fail("读取远程图片失败，未发往 Marvis。")
+    fail("读取远程图片失败，未发往模型服务。")
   }
-  if (!bytes.length) fail("远程图片内容为空，未发往 Marvis。")
+  if (!bytes.length) fail("远程图片内容为空，未发往模型服务。")
   const mime = normalizedMime(bytes, response.headers.get("content-type") ?? "")
-  if (!mime) fail("远程地址返回的不是受支持的 PNG / JPEG / GIF / WebP 图片，未发往 Marvis。")
+  if (!mime) fail("远程地址返回的不是受支持的 PNG / JPEG / GIF / WebP 图片，未发往模型服务。")
   return `data:${mime};base64,${bytes.toString("base64")}`
 }
 
 async function normalizeUrl(value, fetchImpl, lookupImpl) {
   const url = String(value ?? "").trim()
-  if (!url) fail("图片地址为空，未发往 Marvis。")
+  if (!url) fail("图片地址为空，未发往模型服务。")
   // data URI 同样过大小 / base64 / 图片头校验后重编码，不再原样透传。
   if (/^data:image\//i.test(url)) return normalizeDataUri(url)
   if (/^https?:\/\//i.test(url)) return downloadDataUri(url, fetchImpl, lookupImpl)

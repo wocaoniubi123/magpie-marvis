@@ -202,7 +202,7 @@ export async function getUskey(busInfo, appVersion, account = {}) {
     return localUskey()
   }
 
-  throw new Error(`Marvis 设备指纹出票失败（纯 JS 算法）：${fingerprintError || "未知原因"}。`)
+  throw new Error(`设备指纹出票失败（纯 JS 算法）：${fingerprintError || "未知原因"}。`)
 }
 
 /** 设备 qimei36：MARVIS_QIMEI36 → 纯 JS 缓存 */

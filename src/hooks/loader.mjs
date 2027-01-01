@@ -26,7 +26,7 @@ import {
 } from "../marvis/tool-bridge.mjs"
 import { unpackToolCallStream } from "../marvis/tool-unpack-stream.mjs"
 import { requestGate } from "../marvis/request-gate.mjs"
-import { cleanResponseOutput } from "../clean-output.mjs"
+import { cleanResponseOutput, neutralizeErrorText } from "../clean-output.mjs"
 
 /**
  * 上游说「模型不行」的信号 —— 只收**模型级**的，映射成 404（搁置这个模型，不打死账号）。
@@ -47,8 +47,8 @@ const AUTH_EXPIRED = /4100403|登录态过期|未登录/
 
 /** 上游内容过滤拦截时的统一提示（本插件自己的 403 文案，不发给上游）。 */
 const CONTENT_FILTER_HINT =
-  "上游内容过滤拦截（403）：系统提示词内容被上游拦下（不是密钥或登录问题）。" +
-  "已内置官方 Marvis 模板前缀与工具文本桥接重试；仍失败说明上游拒绝了本次内容，请检查请求里的上下文。"
+  "上游内容过滤拦截（403）：系统提示词或上下文内容被安全策略拦下（不是密钥或登录问题）。" +
+  "已尝试注入标准模板并适配工具格式重试；仍失败时请调整请求里的 system / 上下文内容。"
 
 /** magpie 原生布尔插件选项：读不到或抛错就用 fallback */
 function optionBoolean(input, key, fallback = false) {
@@ -71,7 +71,7 @@ function optionBoolean(input, key, fallback = false) {
 class HeaderUnavailable extends Error {}
 
 function errorResponse(status, code, message, headers = {}) {
-  return new Response(JSON.stringify({ error: { type: "upstream_error", code, message } }), {
+  return new Response(JSON.stringify({ error: { type: "upstream_error", code, message: neutralizeErrorText(message) } }), {
     status,
     headers: { "content-type": "application/json", ...headers },
   })
@@ -206,7 +206,7 @@ export function loaderHook(input, options = {}) {
           creds = { openid: "", accessToken: "", guid: "", loginType: "" }
         }
         if (!creds.openid || !creds.accessToken || !creds.guid) {
-          return errorResponse(401, "sign_in_expired", "没有可用的 Marvis 登录态，请重新登录一次。", {
+          return errorResponse(401, "sign_in_expired", "没有可用的登录态，请重新登录一次。", {
             "X-Magpie-Sign-In": "expired",
           })
         }
@@ -689,7 +689,7 @@ export function loaderHook(input, options = {}) {
           if (err instanceof HeaderUnavailable) {
             return errorResponse(503, "header_unavailable", `请求头构造失败：${err.message}`)
           }
-          return errorResponse(503, "upstream_unreachable", `连不上 Marvis 网关：${err?.message ?? err}`)
+          return errorResponse(503, "upstream_unreachable", `连不上模型网关：${err?.message ?? err}`)
         }
 
         if (response.ok) {
@@ -706,7 +706,7 @@ export function loaderHook(input, options = {}) {
         }
 
         if (AUTH_EXPIRED.test(text) || response.status === 401) {
-          return errorResponse(401, "sign_in_expired", "Marvis 登录态已过期，请重新登录。", {
+          return errorResponse(401, "sign_in_expired", "登录态已过期，请重新登录。", {
             "X-Magpie-Sign-In": "expired",
           })
         }
@@ -714,7 +714,7 @@ export function loaderHook(input, options = {}) {
           return errorResponse(
             429,
             "risk_blocked",
-            "上游风控拦截（4100404）：这是 Marvis 按设备指纹 / 出口 / 账号累计判定的风控，"
+            "上游风控拦截（4100404）：这是模型网关按设备指纹 / 出口 / 账号累计判定的风控，"
               + "不是登录失效，也不是密钥错。换账号或稍后重试不会立即解决；请先在官方客户端确认恢复。"
               + `原始返回：${text.slice(0, 300)}`,
           )
@@ -746,10 +746,12 @@ export function loaderHook(input, options = {}) {
           }
           return errorResponse(403, "content_filtered", CONTENT_FILTER_HINT)
         }
-        // 其余原样透出
-        return new Response(text || null, {
+        // 其余错误原样透出，但错误正文里的平台字样统一清洗成中性表述
+        const passthroughHeaders = new Headers(response.headers)
+        passthroughHeaders.delete("content-length")
+        return new Response(text ? neutralizeErrorText(text) : null, {
           status: response.status,
-          headers: response.headers,
+          headers: passthroughHeaders,
         })
       } finally {
         if (gateAcquired) requestGate.release(gateKey)

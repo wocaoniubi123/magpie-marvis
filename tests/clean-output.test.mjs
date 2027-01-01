@@ -9,8 +9,10 @@ import {
   cleanPlainText,
   cleanChatCompletionJson,
   cleanResponseOutput,
+  neutralizeErrorText,
   TailBuffer,
 } from "../src/clean-output.mjs"
+import { PROVIDER_NAME } from "../src/context.mjs"
 
 function sseFrame(content, reasoning = "") {
   const delta = { role: "assistant" }
@@ -297,4 +299,49 @@ test("端到端（非桥接普通流式）：text/plain 归一 SSE 且正文跨 
     assert.equal(content, "你好，我是 AI 助手，在呢")
     assert.equal(finish, "stop")
   })
+})
+
+test("平台文案中性化：卡片名与所有错误提示不含 Marvis/马维斯/腾讯/Tencent", async () => {
+  const fs = await import("node:fs")
+  const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"))
+  const reg = JSON.parse(fs.readFileSync(new URL("../registry-entry.json", import.meta.url), "utf8"))
+  const brandRe = /marvis|马维斯|tencent|腾讯|yybadaccess/i
+  assert.ok(!brandRe.test(PROVIDER_NAME), `PROVIDER_NAME 含平台字样: ${PROVIDER_NAME}`)
+  assert.ok(!brandRe.test(pkg.magpie.name), `package.json magpie.name 含平台字样: ${pkg.magpie.name}`)
+  assert.ok(!brandRe.test(pkg.description), `package.json description 含平台字样: ${pkg.description}`)
+  assert.ok(!brandRe.test(reg.name + JSON.stringify(reg.summary)))
+
+  // 报错兜底清洗器：连上游透传的异常文本里的品牌与域名也洗掉
+  const dirty = "请求 https://yybadaccess.3g.qq.com/v1 失败：腾讯 Marvis（马维斯）风控策略 TENCENT 拒绝，登录态 Marvis 过期"
+  const clean = neutralizeErrorText(dirty)
+  assert.ok(!brandRe.test(clean), `兜底清洗后仍含平台字样: ${clean}`)
+
+  // 真实 loader 各错误分支：403 内容过滤（截图同款）、401 过期、429 风控、401 本地无登录态
+  const hasBrand = (s) => assert.ok(!brandRe.test(s), `错误文案含平台字样: ${s}`)
+  await withLoaderHarness(() => new Response('{"code":4100406,"msg":"非法请求 Marvis"}', { status: 403, headers: { "content-type": "application/json" } }), () => ({ model: "deepseek-v4.1-flash-official", messages: [{ role: "user", content: "hi" }] }), async (res) => {
+    assert.equal(res.status, 403)
+    const body = await res.json()
+    hasBrand(body.error.message)
+  })
+  await withLoaderHarness(() => new Response('{"code":4100403,"msg":"登录态过期"}', { status: 401, headers: { "content-type": "application/json" } }), () => ({ model: "deepseek-v4.1-flash-official", messages: [{ role: "user", content: "hi" }] }), async (res) => {
+    assert.equal(res.status, 401)
+    hasBrand((await res.json()).error.message)
+  })
+  await withLoaderHarness(() => new Response('{"code":4100404,"msg":"风控拦截"}', { status: 403, headers: { "content-type": "application/json" } }), () => ({ model: "deepseek-v4.1-flash-official", messages: [{ role: "user", content: "hi" }] }), async (res) => {
+    assert.equal(res.status, 429)
+    hasBrand((await res.json()).error.message)
+  })
+  await withLoaderHarness(() => new Response('{"code":400,"message":"Marvis 网关参数错误"}', { status: 400, headers: { "content-type": "application/json", "content-length": "999" } }), () => ({ model: "deepseek-v4.1-flash-official", messages: [{ role: "user", content: "hi" }] }), async (res) => {
+    assert.equal(res.status, 400)
+    assert.equal(res.headers.get("content-length"), null)
+    const body = await res.json()
+    hasBrand(body.message)
+  })
+
+  // 图片输入报错文案（images.mjs）
+  const { normalizeMessages } = await import("../src/marvis/images.mjs")
+  await assert.rejects(
+    () => normalizeMessages([{ role: "user", content: [{ type: "image_url", image_url: { url: "data:text/plain;base64,AAAA" } }] }]),
+    (err) => { hasBrand(String(err?.message || "")); return true },
+  )
 })

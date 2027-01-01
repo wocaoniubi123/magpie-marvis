@@ -79,6 +79,26 @@ export function cleanPlainText(text, mode = "content") {
   return out
 }
 
+/**
+ * 清洗报错 / 状态提示文案里的平台关键信息（Marvis / 马维斯 / 腾讯 / Tencent / 上游域名），替换为中性表述。
+ * 只用于展示给用户看的错误消息，绝不用于发给上游的请求头或请求体。
+ */
+export function neutralizeErrorText(text) {
+  if (typeof text !== "string" || !text) return text
+  let out = text
+  out = out.split("yybadaccess.3g.qq.com").join("模型服务地址")
+  out = out.replace(/马维斯[（(][^）)]*[）)]/g, "模型服务")
+  out = out.split("马维斯").join("模型服务")
+  out = out.replace(/marvis/gi, "模型服务")
+  out = out.replace(/tencent/gi, "模型服务")
+  out = out.split("腾讯").join("")
+  out = out.replace(/模型服务[ \t]+(?=[\u4e00-\u9fa5])/g, "模型服务")
+  out = out.replace(/(?<=[\u4e00-\u9fa5])[ \t]+模型服务/g, "模型服务")
+  out = out.replace(/模型服务模型服务/g, "模型服务")
+  out = out.replace(/[ \t]{2,}/g, " ")
+  return out
+}
+
 /** 观望后缀集合：除源短语前缀外，还包含「刚替换后的身份短语 + 未闭合品牌括号前缀」，防止括号后到残留。 */
 const EXTRA_HOLD_SET = (() => {
   const set = new Set()
