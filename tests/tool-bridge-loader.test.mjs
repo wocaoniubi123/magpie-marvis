@@ -732,3 +732,110 @@ test("流式：HTML 正文不被孤立闭合误伤", async () => {
   assert.equal(out, "正文 <div>demo</div> 尾")
   assert.equal(ex.take().calls.length, 0)
 })
+
+// ===== 2027-01-01 第三批实拍（已脱敏）：属性式 arguments 属性是 JSON / 属性值含 > / 嵌套引号 =====
+
+// 实拍（752659b5 line1257）：<tool_call name="Bash" arguments="{\"command\": \"…\"}"}，
+// 属性值是转义过的 JSON 字符串；开标签漏写收尾 '>'（换行直接接 </tool_call>）；
+// 命令多行（\n）且含非法 JSON 转义 \`（JS 模板串反引号）。修复前整块透成正文。
+const ATTR_ARGS_SHAPE = [
+  "<tool_call name=\"Bash\" arguments=\"{\\\"command\\\": \\\"node -e '\\nconst { createHash } = require(\\\\\\\"node:crypto\\\\\\\");\\n// demo comment\\nconst query = String.raw\\\\`{\\\\\\\"conversation_id\\\\\\\":\\\\\\\"conv_demo\\\\\\\",\\\\\\\"page_size\\\\\\\":100}\\\\`;\\nconst ts = \\\\\\\"1700000000000\\\\\\\";\\nconsole.log(\\\\\\\"demo\\\\\\\");\\n'\\\"}\"",
+  "</tool_call>",
+].join("\n")
+
+test("parseBridgedToolCalls：属性式 arguments=\"{…}\"（脱敏实拍）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const { calls, rest } = parseBridgedToolCalls(ATTR_ARGS_SHAPE)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.equal(typeof calls[0].arguments.command, "string")
+  assert.match(calls[0].arguments.command, /^node -e '/)
+  assert.match(calls[0].arguments.command, /String\.raw`\{/)
+  assert.equal(rest, "")
+})
+
+test("parseBridgedToolCalls：属性式 arguments 属性是 JSON（引号未转义变体）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const raw = '<tool_call name="Bash" arguments="{"command": "echo demo"}"></tool_call>'
+  const { calls, rest } = parseBridgedToolCalls(raw)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(calls[0].arguments, { command: "echo demo" })
+  assert.equal(rest, "")
+})
+
+test("parseBridgedToolCalls：属性值含 >（脱敏）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  // 属性值里带重定向符：正则 [^>]* 会在 '>' 处截断开标签（修复前整块丢）
+  const raw = '<tool_call name="Bash" command="echo a > /tmp/demo.txt"></tool_call>'
+  const { calls, rest } = parseBridgedToolCalls(raw)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(calls[0].arguments, { command: "echo a > /tmp/demo.txt" })
+  assert.equal(rest, "")
+})
+
+test("parseBridgedToolCalls：属性值含嵌套引号（脱敏）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const raw = '<tool_call name="Bash" command="echo \\"demo\\""></tool_call>'
+  const { calls, rest } = parseBridgedToolCalls(raw)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(calls[0].arguments, { command: 'echo "demo"' })
+  assert.equal(rest, "")
+})
+
+test("流式：属性式 arguments=\"{…}\" 跨片还原（脱敏实拍）", async () => {
+  const { createMidTextExtractor } = await import("../src/marvis/tool-bridge.mjs")
+  for (const step of [1, 5, 13]) {
+    const ex = createMidTextExtractor()
+    let out = ""
+    for (let i = 0; i < ATTR_ARGS_SHAPE.length; i += step) out += ex.push(ATTR_ARGS_SHAPE.slice(i, i + step))
+    out += ex.flush()
+    const { calls } = ex.take()
+    assert.equal(calls.length, 1, `step=${step}`)
+    assert.equal(calls[0].name, "Bash", `step=${step}`)
+    assert.match(calls[0].arguments.command, /^node -e '/, `step=${step}`)
+    assert.equal(out, "", `step=${step} 正文不应残留块原文`)
+  }
+})
+
+// ===== 2027-01-01 第五批实拍：arguments 的 JSON 字符串里含闭合标签字面量 =====
+// 模型把协议样例当参数写进 arguments（写测试 / grep 命令），普通 search 在字符串内
+// 提前截断：非流式整块解析失败透成正文，流式把半截 JSON 当正文吐出去。
+const CLOSE_TAG_TEXT = "</" + "tool_call>"
+const CLOSE_TAG_LITERAL_SHAPE = `<tool_call>${JSON.stringify({ name: "Bash", arguments: { command: `grep '${CLOSE_TAG_TEXT}' f` } })}${CLOSE_TAG_TEXT}`
+
+test("parseBridgedToolCalls：JSON 字符串内含闭合标签字面量不截断（脱敏）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const { calls, rest } = parseBridgedToolCalls(CLOSE_TAG_LITERAL_SHAPE)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.equal(calls[0].arguments.command, `grep '${CLOSE_TAG_TEXT}' f`)
+  assert.equal(rest, "")
+})
+
+test("流式：JSON 字符串内含闭合标签字面量不提前闭合（脱敏）", async () => {
+  const { createMidTextExtractor } = await import("../src/marvis/tool-bridge.mjs")
+  for (const step of [1, 5, 13]) {
+    const ex = createMidTextExtractor()
+    let out = ""
+    for (let i = 0; i < CLOSE_TAG_LITERAL_SHAPE.length; i += step) out += ex.push(CLOSE_TAG_LITERAL_SHAPE.slice(i, i + step))
+    out += ex.flush()
+    const { calls } = ex.take()
+    assert.equal(calls.length, 1, `step=${step}`)
+    assert.equal(calls[0].name, "Bash", `step=${step}`)
+    assert.equal(calls[0].arguments.command, `grep '${CLOSE_TAG_TEXT}' f`, `step=${step}`)
+    assert.equal(out, "", `step=${step}`)
+  }
+})
+
+test("parseBridgedToolCalls：属性式属性值内含闭合标签字面量不截断（脱敏）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const raw = `<tool_call name="Bash" command="grep '${CLOSE_TAG_TEXT}' f">${CLOSE_TAG_TEXT}`
+  const { calls, rest } = parseBridgedToolCalls(raw)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.equal(calls[0].arguments.command, `grep '${CLOSE_TAG_TEXT}' f`)
+  assert.equal(rest, "")
+})
