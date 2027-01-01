@@ -1,3 +1,4 @@
+import { wrapPlugin } from "./src/fork-wrap.mjs"
 // 腾讯 Marvis 的 magpie 供应商插件
 //
 // 这个文件只做**装配**：钩子实现全在 src/ 里。改哪一块就去看哪个文件。
@@ -25,7 +26,7 @@ import { authHooks } from "./src/auth.mjs"
 import { modelsHook } from "./src/hooks/models.mjs"
 import { PROVIDER, PROVIDER_NAME, BASE_V1, staticModels, providerModels, DEFAULT_MODEL } from "./src/context.mjs"
 
-export const MarvisAuthPlugin = async (input, options) => {
+const __upstreamPluginImpl = async (input, options) => {
   return {
     config: configHook(),
     auth: authHooks(input, options),
@@ -46,3 +47,6 @@ export const _internal = {
   providerModels,
   DEFAULT_MODEL,
 }
+
+// __FORK_WRAP__ 以下由 scripts/apply-fork.mjs 自动生成（外层清洗与中性文案包装入口，请勿手改）
+export const MarvisAuthPlugin = async (input, options) => wrapPlugin(await __upstreamPluginImpl(input, options))

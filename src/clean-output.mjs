@@ -87,14 +87,23 @@ export function neutralizeErrorText(text) {
   if (typeof text !== "string" || !text) return text
   let out = text
   out = out.split("yybadaccess.3g.qq.com").join("模型服务地址")
+  // 先处理常见搭配，让洗后的中文句子读起来自然通顺
+  out = out.replace(/Marvis[（(]马维斯[）)]/gi, "模型服务")
   out = out.replace(/马维斯[（(][^）)]*[）)]/g, "模型服务")
+  out = out.replace(/Marvis\s*模板/gi, "标准模板")
+  out = out.replace(/Marvis\s*网关/gi, "模型网关")
+  out = out.replace(/Marvis\s*登录态/gi, "登录态")
+  out = out.replace(/Marvis\s*账号/gi, "账号")
+  out = out.replace(/Marvis\s*客户端/gi, "官方客户端")
+  out = out.replace(/Marvis\s*设备指纹/gi, "设备指纹")
+  // 剩余零散品牌词统一替换为中性词
   out = out.split("马维斯").join("模型服务")
   out = out.replace(/marvis/gi, "模型服务")
   out = out.replace(/tencent/gi, "模型服务")
   out = out.split("腾讯").join("")
   out = out.replace(/模型服务[ \t]+(?=[\u4e00-\u9fa5])/g, "模型服务")
   out = out.replace(/(?<=[\u4e00-\u9fa5])[ \t]+模型服务/g, "模型服务")
-  out = out.replace(/模型服务模型服务/g, "模型服务")
+  out = out.replace(/(模型服务){2,}/g, "模型服务")
   out = out.replace(/[ \t]{2,}/g, " ")
   return out
 }

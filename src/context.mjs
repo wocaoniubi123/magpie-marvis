@@ -12,8 +12,8 @@
 /** 厂商 id：agent 用 `<id>/<model>` 命名 */
 export const PROVIDER = "marvis"
 
-/** 卡片上显示的供应商名：必须 <中文> <English>（中性名称，不含平台敏感字样） */
-export const PROVIDER_NAME = "智能助手 Smart Assistant"
+/** 卡片上显示的供应商名：必须 <中文> <English> */
+export const PROVIDER_NAME = "腾讯 Marvis TENCENT"
 
 /** 业务接口基址（/v3/*：用户信息、钱包） */
 export const BASE = "https://yybadaccess.3g.qq.com"

@@ -40,7 +40,7 @@ jobs:
           fi
           git fetch --no-tags upstream main
 
-      - name: 安全合并与测试闸门（测试全过才提交推送，失败撤销保留旧版）
+      - name: 全自动合并 + 外层清洗自动注入 + 测试闸门（测试全过才推送）
         id: merge
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -78,26 +78,52 @@ jobs:
             exit 1
           }
 
-          echo "开始执行三路合并（暂不提交，先过测试） git merge --no-ff --no-commit upstream/main ..."
+          echo "开始执行三路合并（暂不提交） git merge --no-ff --no-commit upstream/main ..."
           if ! git merge --no-ff --no-commit upstream/main > merge.log 2>&1; then
             cat merge.log
-            fail_and_abort "Git 合并发生冲突"
+            echo "检测到文本冲突，启动自动解冲突（上游源码取上游原版，本 fork 自有模块保留本地版，随后统一自动注入外层清洗）..."
+            CONFLICT_LIST="$(git diff --name-only --diff-filter=U || true)"
+            if [ -z "$CONFLICT_LIST" ]; then
+              fail_and_abort "合并失败但未找到冲突文件"
+            fi
+            while IFS= read -r cf; do
+              [ -z "$cf" ] && continue
+              echo "自动处理冲突文件: $cf"
+              if git cat-file -e "upstream/main:$cf" 2>/dev/null; then
+                git show "upstream/main:$cf" > "$cf"
+                git add -- "$cf"
+              else
+                git checkout --ours -- "$cf" 2>/dev/null || true
+                git add -- "$cf"
+              fi
+            done <<< "$CONFLICT_LIST"
+            REMAIN_U="$(git diff --name-only --diff-filter=U || true)"
+            if [ -n "$REMAIN_U" ]; then
+              fail_and_abort "自动解冲突后仍有未解决文件: $REMAIN_U"
+            fi
+          else
+            cat merge.log
           fi
-          cat merge.log
 
-          echo "合并完成（未提交），开始运行全量测试 npm test ..."
+          echo "执行本 fork 外层清洗与中性文案自动注入（scripts/apply-fork.mjs）..."
+          if ! node scripts/apply-fork.mjs; then
+            fail_and_abort "外层清洗注入脚本执行失败"
+          fi
+          git add index.mjs package.json registry-entry.json
+
+          echo "开始运行全量测试 npm test（含清洗功能专项测试与上游全部测试）..."
           if ! npm test; then
-            fail_and_abort "合并后测试未通过（自动合并存在逻辑冲突或上游测试失败）"
+            fail_and_abort "合并或清洗注入后测试未通过"
           fi
 
           if [ "$(git rev-parse HEAD)" != "$BEFORE_HEAD" ]; then
             fail_and_abort "合并过程意外变更了 HEAD 提交号"
           fi
 
-          git commit -m "chore(sync): 自动安全合并上游更新（保留本地输出清洗，测试已通过）"
+          git commit -m "chore(sync): 自动合并上游更新（外层清洗自动注入保留，测试全过）"
           if [ "$(git rev-parse HEAD)" != "$BEFORE_HEAD" ]; then
             git push origin main
-            echo "测试全过，上游更新已自动合入并推送。"
+            echo "全自动合并完成，清洗已保留，测试全过并已推送。"
             echo "merged=true" >> "$GITHUB_OUTPUT"
           else
             echo "合并后提交未变化。"

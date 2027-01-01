@@ -27,7 +27,6 @@ import {
 } from "../marvis/tool-bridge.mjs"
 import { unpackToolCallStream } from "../marvis/tool-unpack-stream.mjs"
 import { requestGate } from "../marvis/request-gate.mjs"
-import { cleanResponseOutput, neutralizeErrorText } from "../clean-output.mjs"
 
 /**
  * 上游说「模型不行」的信号 —— 只收**模型级**的，映射成 404（搁置这个模型，不打死账号）。
@@ -46,10 +45,20 @@ const RISK_BLOCK = /4100404|风控拦截/
 /** 登录态过期 */
 const AUTH_EXPIRED = /4100403|登录态过期|未登录/
 
-/** 上游内容过滤拦截时的统一提示（本插件自己的 403 文案，不发给上游）。 */
+/**
+ * 上游 403「非法请求」的统一提示（本插件自己的文案，不发给上游）。
+ *
+ * 403 4100406 有两类成因，用户从状态码分不出来：
+ *   · 上游收紧了 system 模板校验（例：2027-01-01 10:29Z 起要求前缀含「## Windows 环境身份补充」段）：
+ *     任何请求（包括只发一句「你好」的最小请求）都会 403，升级插件即可；
+ *   · 本次请求的上下文触发内容拦截：最小请求正常，只有这个请求 403。
+ * 旧文案一律说「系统提示词内容被拦下，请检查上下文」，模板过期时会把用户带偏。
+ */
 const CONTENT_FILTER_HINT =
-  "上游内容过滤拦截（403）：系统提示词或上下文内容被安全策略拦下（不是密钥或登录问题）。" +
-  "已尝试注入标准模板并适配工具格式重试；仍失败时请调整请求里的 system / 上下文内容。"
+  "上游拒绝了本次请求（403 / 4100406 非法请求，不是密钥或登录问题）。" +
+  "请先用最小请求（只发一句「你好」）区分：最小请求也 403，通常是上游收紧了 system 模板校验、插件内置的官方前缀已过期，请先升级插件；" +
+  "最小请求正常、只有本请求 403，才是本次上下文触发了内容拦截，请检查请求里的 system / 消息内容。" +
+  "已内置官方 Marvis 模板前缀与工具文本桥接。"
 
 /** magpie 原生布尔插件选项：读不到或抛错就用 fallback */
 function optionBoolean(input, key, fallback = false) {
@@ -72,7 +81,7 @@ function optionBoolean(input, key, fallback = false) {
 class HeaderUnavailable extends Error {}
 
 function errorResponse(status, code, message, headers = {}) {
-  return new Response(JSON.stringify({ error: { type: "upstream_error", code, message: neutralizeErrorText(message) } }), {
+  return new Response(JSON.stringify({ error: { type: "upstream_error", code, message } }), {
     status,
     headers: { "content-type": "application/json", ...headers },
   })
@@ -207,7 +216,7 @@ export function loaderHook(input, options = {}) {
           creds = { openid: "", accessToken: "", guid: "", loginType: "" }
         }
         if (!creds.openid || !creds.accessToken || !creds.guid) {
-          return errorResponse(401, "sign_in_expired", "没有可用的登录态，请重新登录一次。", {
+          return errorResponse(401, "sign_in_expired", "没有可用的 Marvis 登录态，请重新登录一次。", {
             "X-Magpie-Sign-In": "expired",
           })
         }
@@ -304,11 +313,6 @@ export function loaderHook(input, options = {}) {
          * 上游给流式响应时带的是 text/plain（实测 100% 是 SSE）—— 归一化 content-type。
          * ⚠ 只改写 text/plain：application/json 是真·非流式响应，不能动，
          *   否则下游 isSse 判定会把它当 SSE 处理（桥接层 flush 只出 [DONE]）。
-         *
-         * 本 fork 说明：身份自称清洗（cleanResponseOutput）统一挂在 unpackResponse 桥接还原
-         * 之后的最外层（见下方两处 return）。这样桥接层先把正文里的 <tool_call> 还原成
-         * tool_calls，清洗再只处理最终正文与思考链（绝不改动 tool_calls），同时避免上游
-         * 改动本函数内部时反复产生合并冲突。
          */
         const normalizeStreaming = (res) => {
           const ct = res.headers.get("content-type") ?? ""
@@ -705,12 +709,11 @@ export function loaderHook(input, options = {}) {
           if (err instanceof HeaderUnavailable) {
             return errorResponse(503, "header_unavailable", `请求头构造失败：${err.message}`)
           }
-          return errorResponse(503, "upstream_unreachable", `连不上模型网关：${err?.message ?? err}`)
+          return errorResponse(503, "upstream_unreachable", `连不上 Marvis 网关：${err?.message ?? err}`)
         }
 
         if (response.ok) {
-          // 本 fork：先经上游桥接还原工具调用，再在最外层清洗身份自称
-          return cleanResponseOutput(await unpackResponse(normalizeStreaming(response)))
+          return await unpackResponse(normalizeStreaming(response))
         }
 
         // —— 错误分流：只读 **错误** 的 body（成功响应绝不读，见文件头 ⚠）——
@@ -722,7 +725,7 @@ export function loaderHook(input, options = {}) {
         }
 
         if (AUTH_EXPIRED.test(text) || response.status === 401) {
-          return errorResponse(401, "sign_in_expired", "登录态已过期，请重新登录。", {
+          return errorResponse(401, "sign_in_expired", "Marvis 登录态已过期，请重新登录。", {
             "X-Magpie-Sign-In": "expired",
           })
         }
@@ -730,7 +733,7 @@ export function loaderHook(input, options = {}) {
           return errorResponse(
             429,
             "risk_blocked",
-            "上游风控拦截（4100404）：这是模型网关按设备指纹 / 出口 / 账号累计判定的风控，"
+            "上游风控拦截（4100404）：这是 Marvis 按设备指纹 / 出口 / 账号累计判定的风控，"
               + "不是登录失效，也不是密钥错。换账号或稍后重试不会立即解决；请先在官方客户端确认恢复。"
               + `原始返回：${text.slice(0, 300)}`,
           )
@@ -756,19 +759,17 @@ export function loaderHook(input, options = {}) {
                 const retry = await callUpstream(JSON.stringify(retryBody))
                 if (retry.ok) {
                   bridgedThisRequest = true
-                  return cleanResponseOutput(await unpackResponse(normalizeStreaming(retry)))
+                  return await unpackResponse(normalizeStreaming(retry))
                 }
               } catch { /* 兜底失败走统一 403 */ }
             }
           }
           return errorResponse(403, "content_filtered", CONTENT_FILTER_HINT)
         }
-        // 其余错误原样透出，但错误正文里的平台字样统一清洗成中性表述
-        const passthroughHeaders = new Headers(response.headers)
-        passthroughHeaders.delete("content-length")
-        return new Response(text ? neutralizeErrorText(text) : null, {
+        // 其余原样透出
+        return new Response(text || null, {
           status: response.status,
-          headers: passthroughHeaders,
+          headers: response.headers,
         })
       } finally {
         if (gateAcquired) requestGate.release(gateKey)

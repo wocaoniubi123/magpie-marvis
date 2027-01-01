@@ -12,7 +12,6 @@ import { mkdir, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { usage as buildUsage, usageWindow } from "../quota.mjs"
-import { neutralizeErrorText } from "../clean-output.mjs"
 import { businessHeaders } from "../marvis/protocol.mjs"
 import { BASE } from "../context.mjs"
 
@@ -68,7 +67,7 @@ export function usageHook() {
       loginType: String(meta.loginType ?? "1"),
     }
     if (!acct.accessToken || !acct.openid) {
-      return { error: "尚未登录", windows: [] }
+      return { error: "尚未登录 Marvis", windows: [] }
     }
 
     /** @type {any} */
@@ -88,7 +87,7 @@ export function usageHook() {
     } catch (err) {
       await recordFailure(err)
       // 读取失败不要把整次判死：返回空窗口 + error，magpie 会保留旧值
-      return { error: neutralizeErrorText(`读取额度失败：${/** @type {any} */ (err)?.message ?? err}`), windows: [] }
+      return { error: `读取令牌钱包失败：${/** @type {any} */ (err)?.message ?? err}`, windows: [] }
     }
 
     const total = Number(wallet.total_tokens ?? 0)
@@ -97,7 +96,7 @@ export function usageHook() {
     const frozen = Number(wallet.frozen_tokens ?? 0)
 
     return buildUsage({
-      plan: "账户额度",
+      plan: "Marvis 令牌",
       windows: [
         // 主窗口：数量型（amount + limit）。路由排序读的就是它。
         usageWindow({

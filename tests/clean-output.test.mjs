@@ -4,7 +4,8 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { loaderHook } from "../src/hooks/loader.mjs"
+import { MarvisAuthPlugin } from "../index.mjs"
+import { wrapFetch, wrapAuth, FORK_PROVIDER_NAME, FORK_USAGE_PLAN } from "../src/fork-wrap.mjs"
 import {
   cleanPlainText,
   cleanChatCompletionJson,
@@ -12,7 +13,6 @@ import {
   neutralizeErrorText,
   TailBuffer,
 } from "../src/clean-output.mjs"
-import { PROVIDER_NAME } from "../src/context.mjs"
 
 function sseFrame(content, reasoning = "") {
   const delta = { role: "assistant" }
@@ -195,8 +195,8 @@ async function withLoaderHarness(reply, makeBody, run) {
   process.env.MARVIS_QIMEI36 = "a".repeat(36)
   globalThis.fetch = async () => reply()
   try {
-    const factory = loaderHook({ magpie: { option: () => undefined } }, {})
-    const hooks = await factory(async () => LOADER_AUTH)
+    const plugin = await MarvisAuthPlugin({ magpie: { option: () => undefined } }, {})
+    const hooks = await plugin.auth.loader(async () => LOADER_AUTH)
     const response = await hooks.fetch("https://example.test/v1/chat/completions", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -306,11 +306,17 @@ test("平台文案中性化：卡片名与所有错误提示不含 Marvis/马维
   const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"))
   const reg = JSON.parse(fs.readFileSync(new URL("../registry-entry.json", import.meta.url), "utf8"))
   const brandRe = /marvis|马维斯|tencent|腾讯|yybadaccess/i
-  assert.ok(!brandRe.test(PROVIDER_NAME), `PROVIDER_NAME 含平台字样: ${PROVIDER_NAME}`)
   assert.ok(!brandRe.test(pkg.magpie.name), `package.json magpie.name 含平台字样: ${pkg.magpie.name}`)
   // 注：package.json 顶层 description 紧贴 version，刻意与上游原文保持一致以避免每次上游 bump 版本号触发合并冲突；
-  // 用户界面显示的卡片名来自 magpie.name 与 PROVIDER_NAME，均已中性化。
+  // 用户界面显示的卡片名来自 magpie.name 与包装后的 config.provider.name，均已中性化。
   assert.ok(!brandRe.test(reg.name + JSON.stringify(reg.summary)))
+
+  // 包装后的 config 必须强制把旧名称改为中性名称
+  const pluginInstance = await MarvisAuthPlugin({ magpie: { option: () => undefined } }, {})
+  const cfg = { provider: { marvis: { name: "腾讯 Marvis TENCENT" } } }
+  await pluginInstance.config(cfg)
+  assert.equal(cfg.provider.marvis.name, FORK_PROVIDER_NAME)
+  assert.ok(!brandRe.test(cfg.provider.marvis.name))
 
   // 报错兜底清洗器：连上游透传的异常文本里的品牌与域名也洗掉
   const dirty = "请求 https://yybadaccess.3g.qq.com/v1 失败：腾讯 Marvis（马维斯）风控策略 TENCENT 拒绝，登录态 Marvis 过期"
@@ -339,10 +345,39 @@ test("平台文案中性化：卡片名与所有错误提示不含 Marvis/马维
     hasBrand(body.message)
   })
 
-  // 图片输入报错文案（images.mjs）
-  const { normalizeMessages } = await import("../src/marvis/images.mjs")
-  await assert.rejects(
-    () => normalizeMessages([{ role: "user", content: [{ type: "image_url", image_url: { url: "data:text/plain;base64,AAAA" } }] }]),
-    (err) => { hasBrand(String(err?.message || "")); return true },
+  // 图片输入报错：上游 images.mjs 原文含 Marvis，但经过外层包装 fetch 后返回给客户端的 400 必须已洗成中性
+  await withLoaderHarness(
+    () => { throw new Error("不应发出上游请求") },
+    () => ({ model: "deepseek-v4.1-flash-official", messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:text/plain;base64,AAAA" } }] }] }),
+    async (res) => {
+      assert.equal(res.status, 400)
+      const body = await res.json()
+      hasBrand(body.error.message)
+    },
   )
+})
+
+test("外层包装边界保护：入口只导出 1 个插件函数、401 换号头与状态码保留、额度文案中性化", async () => {
+  const entry = await import("../index.mjs")
+  const fnExports = Object.values(entry).filter((v) => typeof v === "function")
+  assert.equal(fnExports.length, 1, "入口只能导出 MarvisAuthPlugin 一个函数，避免宿主当成多插件")
+
+  const wrapped = wrapFetch(async () => new Response('{"msg":"Marvis 登录失效"}', {
+    status: 401,
+    headers: { "content-type": "application/json", "x-magpie-sign-in": "expired", "retry-after": "3" },
+  }))
+  const res = await wrapped("https://example.test/v1/chat/completions", {})
+  assert.equal(res.status, 401, "401 状态码必须原样保留供网关切号")
+  assert.equal(res.headers.get("x-magpie-sign-in"), "expired", "登录失效头必须原样保留")
+  assert.equal(res.headers.get("retry-after"), "3", "retry-after 头必须原样保留")
+  const body = await res.json()
+  assert.ok(!/marvis/i.test(body.msg), "401 正文里的 Marvis 已被洗掉")
+
+  const auth = wrapAuth({
+    usage: async () => ({ plan: "Marvis 令牌", error: "读取失败：尚未登录 Marvis", windows: [] }),
+  })
+  const u = await auth.usage(async () => ({}))
+  assert.equal(u.plan, FORK_USAGE_PLAN)
+  assert.ok(!/marvis|马维斯/i.test(u.error))
+  assert.deepEqual(u.windows, [])
 })

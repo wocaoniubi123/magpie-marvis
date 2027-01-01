@@ -70,13 +70,13 @@ export class ImageError extends Error {
 export function classifyImageFailure(status, text) {
   const body = String(text ?? "")
   if (status === 402 || /3000001|token\s*不足|额度不足/i.test(body)) {
-    return new ImageError(429, "quota_exhausted", "当前账号今天的额度已用完（上游 402 / 3000001），请切换其它账号。")
+    return new ImageError(429, "quota_exhausted", "这个 Marvis 账号今天的令牌额度已用完（上游 402 / 3000001），交给宿主换下一个账号。")
   }
   if (status === 401 || /4100403|登录态过期/.test(body)) {
-    return new ImageError(401, "sign_in_expired", "登录态已过期，请重新登录。", "expired")
+    return new ImageError(401, "sign_in_expired", "Marvis 登录态已过期，请重新登录。", "expired")
   }
   if (status === 403 && /4100404|风控/.test(body)) {
-    return new ImageError(403, "risk_blocked", "上游风控拦截（4100404）：这是模型网关按设备指纹 / 出口 / 账号累计判定的风控，不自动重试。请稍后再试或换账号。")
+    return new ImageError(403, "risk_blocked", "上游风控拦截（4100404）：这是 Marvis 按设备指纹 / 出口 / 账号累计判定的风控，已按 fail-fast 处理，不自动重试。请稍后再试或换账号。")
   }
   if (status === 403 && /非法请求|permission_error|4100406/i.test(body)) {
     return new ImageError(403, "content_filtered", `上游判定内容违规（4100406）：${body.slice(0, 200)}`)
@@ -311,7 +311,7 @@ async function waitForArtifacts(acct, conversationId, taskId, signal) {
         // 任务 FAILED 的说明里偶尔也带着额度/风控的字样：能认出来就按那套分流，
         // 认不出来就是普通的上游失败（502，不是账号问题）
         if (/3000001|token\s*不足|额度不足/.test(detail)) {
-          throw new ImageError(429, "quota_exhausted", `当前账号今天的额度已用完：${detail.slice(0, 200)}`)
+          throw new ImageError(429, "quota_exhausted", `这个 Marvis 账号今天的令牌额度已用完：${detail.slice(0, 200)}`)
         }
         if (/4100404|风控/.test(detail)) {
           throw new ImageError(403, "risk_blocked", `文生图被上游风控（4100404）：${detail.slice(0, 200)}`)
