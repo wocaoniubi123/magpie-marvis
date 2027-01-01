@@ -16,12 +16,18 @@ concurrency:
 jobs:
   safe-merge:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: 检出当前 fork 的 main 分支
         uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
+
+      - name: 配置 Node 运行环境（满足 package.json engines）
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - name: 配置 git 身份与上游仓库地址
         run: |
@@ -34,13 +40,14 @@ jobs:
           fi
           git fetch --no-tags upstream main
 
-      - name: 安全合并上游（冲突撤销保留清洗并红灯失败）
+      - name: 安全合并与测试闸门（测试全过才提交推送，失败撤销保留旧版）
         id: merge
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -u
           BEFORE_HEAD="$(git rev-parse HEAD)"
+          UPSTREAM_SHORT="$(git rev-parse --short upstream/main)"
 
           if git merge-base --is-ancestor upstream/main HEAD; then
             echo "上游没有新提交，当前已是最新。"
@@ -48,38 +55,51 @@ jobs:
             exit 0
           fi
 
-          echo "开始执行三路合并 git merge upstream/main ..."
-          if git merge --no-ff upstream/main -m "chore(sync): 自动安全合并上游更新（保留本地输出清洗）" > merge.log 2>&1; then
-            cat merge.log
-            if [ "$(git rev-parse HEAD)" != "$BEFORE_HEAD" ]; then
-              git push origin main
-              echo "上游更新已自动合入并保留本地清洗代码。"
-              echo "merged=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "合并后提交未变化。"
-              echo "merged=false" >> "$GITHUB_OUTPUT"
-            fi
-          else
-            echo "检测到合并冲突！立即撤销合并，保护本地清洗不被覆盖："
-            cat merge.log
+          fail_and_abort() {
+            local reason="$1"
+            echo "$reason"
             CONFLICT_FILES="$(git diff --name-only --diff-filter=U 2>/dev/null || true)"
-            git merge --abort 2>/dev/null || git reset --merge
-            echo "已执行撤销合并，当前 HEAD: $(git rev-parse HEAD)（与合并前一致：$BEFORE_HEAD）"
+            git merge --abort 2>/dev/null || git reset --merge 2>/dev/null || true
+            echo "已撤销合并，当前 HEAD: $(git rev-parse HEAD)（与合并前一致：$BEFORE_HEAD）"
 
-            UPSTREAM_SHORT="$(git rev-parse --short upstream/main)"
             ISSUE_MARKER="<!-- sync-upstream-conflict -->"
-            ISSUE_TITLE="上游同步冲突提醒（本地清洗已完整保留）"
-            ISSUE_BODY="${ISSUE_MARKER} 每小时同步与上游存在冲突，已撤销合并保留清洗。冲突文件：${CONFLICT_FILES} 。请在本地执行 git merge upstream/main 手动合并。"
+            ISSUE_TITLE="上游同步受阻提醒（已保护当前可用版本）"
+            ISSUE_BODY="${ISSUE_MARKER} 同步上游 ${UPSTREAM_SHORT} 受阻：${reason}。相关文件：${CONFLICT_FILES} 。已撤销合并，远端版本保持原样（含本地清洗），待人工处理后继续。"
 
-            # Issue 提醒仅作附加项：仓库未开启 Issues 时静默跳过，不影响下面的 exit 1 冲突报错
             EXISTING="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "${ISSUE_MARKER} in:body" --json number --jq '.[0].number // empty' 2>/dev/null || true)"
             if [ -n "$EXISTING" ]; then
-              gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body "再次检测到上游冲突（上游 ${UPSTREAM_SHORT}），清洗仍保留。" 2>/dev/null || true
+              gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body "同步上游 ${UPSTREAM_SHORT} 受阻：${reason}（已撤销合并，远端版本未变）。" 2>/dev/null || true
             else
               gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body "$ISSUE_BODY" 2>/dev/null || true
             fi
 
-            echo "::error::上游合并发生冲突，已保护本地清洗并放弃合并，本次任务以失败退出。"
+            echo "::error::${reason}，已保护当前版本与本地清洗并放弃推送。"
             echo "merged=false" >> "$GITHUB_OUTPUT"
             exit 1
+          }
+
+          echo "开始执行三路合并（暂不提交，先过测试） git merge --no-ff --no-commit upstream/main ..."
+          if ! git merge --no-ff --no-commit upstream/main > merge.log 2>&1; then
+            cat merge.log
+            fail_and_abort "Git 合并发生冲突"
+          fi
+          cat merge.log
+
+          echo "合并完成（未提交），开始运行全量测试 npm test ..."
+          if ! npm test; then
+            fail_and_abort "合并后测试未通过（自动合并存在逻辑冲突或上游测试失败）"
+          fi
+
+          if [ "$(git rev-parse HEAD)" != "$BEFORE_HEAD" ]; then
+            fail_and_abort "合并过程意外变更了 HEAD 提交号"
+          fi
+
+          git commit -m "chore(sync): 自动安全合并上游更新（保留本地输出清洗，测试已通过）"
+          if [ "$(git rev-parse HEAD)" != "$BEFORE_HEAD" ]; then
+            git push origin main
+            echo "测试全过，上游更新已自动合入并推送。"
+            echo "merged=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "合并后提交未变化。"
+            echo "merged=false" >> "$GITHUB_OUTPUT"
           fi
