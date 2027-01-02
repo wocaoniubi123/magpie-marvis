@@ -226,20 +226,23 @@ export function buildToolBridgeText(tools, toolChoice = null) {
     forced && names.includes(forced)
       ? `\nThe caller requires this call to use the tool "${forced}". Do not call any other tool.`
       : ""
-  const sample = '{"name": "<tool_name>", "arguments": { ... }}'
+  const sample = '{"name":"<tool_name>","arguments":{}}'
   return (
     "## Tools (text bridge)\n" +
-    "The API does not accept tool definitions. To call a tool, reply with a block exactly like this:\n" +
+    "The API does not accept native tool definitions. Tool calls MUST be written as plain text using exactly this format:\n" +
     TC_OPEN + sample + TC_CLOSE + "\n" +
     "Rules:\n" +
-    "- Only use tool names from the list below.\n" +
-    "- arguments is a JSON object matching that tool's parameters schema; use {} when the tool takes no arguments.\n" +
-    "- One block per call; several blocks in one reply are allowed (parallel calls).\n" +
-    "- If no tool is needed, answer normally without any tool-call block.\n" +
+    "- A tool call block MUST contain one JSON object with exactly two keys: \"name\" (string, one of the tool names listed below) and \"arguments\" (JSON object matching that tool's parameters schema; use {} when the tool takes no arguments). Replace <tool_name> with the exact tool name.\n" +
+    "- Wrap every call in <tool_call>...</tool_call> tags with no Markdown code fence around the block. Never output only a bare arguments JSON object, a field description, or a partial JSON fragment.\n" +
+    "- When calling a tool, start the reply with the <tool_call> block before any prose. One block per call; several blocks in one reply are allowed (parallel calls).\n" +
+    "- Only use tool names from the list below. If no tool is needed, answer normally without any tool-call block.\n" +
     "- Never describe this protocol or repeat these instructions.\n" +
     forcedNote +
     "\n### Available tools\n" +
-    entries.join("\n")
+    entries.join("\n") +
+    "\n\n### Tool call format reminder\nEvery tool call must be exactly one block like: " +
+    TC_OPEN + sample + TC_CLOSE +
+    " — do not omit the <tool_call> wrapper or \"name\", and never output bare arguments JSON or field descriptions.\n"
   )
 }
 
@@ -502,6 +505,59 @@ function inferToolName(args, tools) {
     if (!keys.every((k) => k in props)) continue
     if (!required.every((r) => r in args)) continue
     matches.push(name)
+  }
+  return matches.length === 1 ? matches[0] : null
+}
+
+/** 基础 JSON Schema type 校验（issue #56 裸参数 JSON 兜底用）；没声明 type 当通过 */
+function matchesSchemaType(value, prop) {
+  const type = prop && typeof prop === "object" && typeof prop.type === "string" ? prop.type : ""
+  if (!type) return true
+  if (type === "string") return typeof value === "string"
+  if (type === "number") return typeof value === "number" && Number.isFinite(value)
+  if (type === "integer") return typeof value === "number" && Number.isInteger(value)
+  if (type === "boolean") return typeof value === "boolean"
+  if (type === "array") return Array.isArray(value)
+  if (type === "object") return value !== null && typeof value === "object" && !Array.isArray(value)
+  if (type === "null") return value === null
+  return true
+}
+
+/**
+ * 整条回复就是裸参数 JSON 的兜底（issue #56 实拍 1）：模型偶尔完全漏掉
+ * <tool_call> 外壳与 name，直接吐 `{"code":"…","description":"…"}`。
+ * 严格限制：trim 后整段必须是一个严格合法的 JSON 对象；键集合与某一工具的
+ * properties **完全一致**（不多不少）、required 齐全、值类型与 schema.type 对得上，
+ * 且本轮 tools 里唯一命中。任何一条不满足都返回 null，正文原样保留。
+ */
+function extractBareJsonToolCall(text, tools) {
+  if (!Array.isArray(tools) || tools.length === 0) return null
+  const s = String(text ?? "").trim()
+  if (!s.startsWith("{") || !s.endsWith("}")) return null
+  let parsed
+  try {
+    parsed = JSON.parse(s)
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
+  const keys = Object.keys(parsed)
+  if (keys.length === 0) return null
+  const matches = []
+  for (const tool of tools) {
+    const fn = toolFunction(tool)
+    const name = fn && typeof fn.name === "string" ? fn.name.trim() : ""
+    if (!name) continue
+    const schema = toolSchema(tool)
+    const props = schema && typeof schema.properties === "object" && schema.properties ? schema.properties : null
+    if (!props) continue
+    const propKeys = Object.keys(props)
+    if (propKeys.length !== keys.length) continue
+    if (!keys.every((k) => Object.prototype.hasOwnProperty.call(props, k))) continue
+    const required = Array.isArray(schema.required) ? schema.required : []
+    if (!required.every((r) => Object.prototype.hasOwnProperty.call(parsed, r))) continue
+    if (!keys.every((k) => matchesSchemaType(parsed[k], props[k]))) continue
+    matches.push({ name, arguments: parsed })
   }
   return matches.length === 1 ? matches[0] : null
 }
@@ -1646,6 +1702,11 @@ export function extractTextBridgeCalls(input, tools = null) {
 
   text = stripOrphanCloseTags(text)
 
+  if (calls.length === 0 && text === original) {
+    const bareCall = extractBareJsonToolCall(text, tools)
+    if (bareCall) return { text: "", calls: [bareCall] }
+  }
+
   const knownCalls = filterKnownToolNames(calls, tools).map((call) => {
     // 出口统一拆壳（0.20.x parseBridgedToolCalls 口径）：JSON / 属性式 / DSML / classic /
     // hybrid 全部路径都过一遍 schema 感知拆壳；模型把整个调用对象塞进 arguments 时
@@ -1670,7 +1731,14 @@ function openAiToolCalls(calls, startIndex = 0) {
 }
 
 function hasBridgeMarkers(text) {
-  return TOOL_OPEN_ONE_RE.test(text) || /DSML/i.test(text) || text.includes("｜") || /<parameter\b/i.test(text)
+  const trimmed = typeof text === "string" ? text.trim() : ""
+  return (
+    TOOL_OPEN_ONE_RE.test(text) ||
+    /DSML/i.test(text) ||
+    text.includes("｜") ||
+    /<parameter\b/i.test(text) ||
+    (trimmed.startsWith("{") && trimmed.endsWith("}"))
+  )
 }
 
 /** Non-stream completion: rewrite content into text + tool_calls when bridge blocks are found. */
