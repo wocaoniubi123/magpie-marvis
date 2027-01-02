@@ -563,6 +563,87 @@ test("extractTextBridgeCalls：修不了的非 JSON 块仍原样保留", () => {
 })
 
 // ---------------------------------------------------------------------------
+// 对象键后漏冒号（issue #54）
+// ---------------------------------------------------------------------------
+
+test("extractTextBridgeCalls：对象键后漏冒号 + 裸引号 + 未闭合块仍能还原（issue #54 实拍 1）", () => {
+  const src =
+    '<tool_call>{"name":"Bash","arguments"{"command":"cd F:/code/demo && for i in $(seq 1 150); do line="$(date +%H:%M:%S)"; j=$(grep -o \'"jobId":"[^"]*"\' "$D/active.json" | cut -d\'"\' -f4); echo "$line"; done; awk \'{$1=""; print}\' "$OUT"","description":"采样并记录每个槽的 jobId","timeout_ms":240000,"run_in_background":false}}'
+  const { text, calls } = extractTextBridgeCalls(src, [TOOL_BASH, TOOL_READ])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(Object.keys(calls[0].arguments).sort(), ["command", "description", "run_in_background", "timeout_ms"])
+  assert.equal(
+    calls[0].arguments.command,
+    'cd F:/code/demo && for i in $(seq 1 150); do line="$(date +%H:%M:%S)"; j=$(grep -o \'"jobId":"[^"]*"\' "$D/active.json" | cut -d\'"\' -f4); echo "$line"; done; awk \'{$1=""; print}\' "$OUT"',
+  )
+  assert.equal(calls[0].arguments.description, "采样并记录每个槽的 jobId")
+  assert.equal(calls[0].arguments.timeout_ms, 240000)
+  assert.equal(calls[0].arguments.run_in_background, false)
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：键后漏冒号补在对象 / 数组值前，正常 JSON 不受影响", () => {
+  const arr = '<tool_call>{"name":"Bash","arguments":{"command":"ls","rest"[1,2]}}</tool_call>'
+  const r1 = extractTextBridgeCalls(arr)
+  assert.equal(r1.calls.length, 1)
+  assert.deepEqual(r1.calls[0].arguments, { command: "ls", rest: [1, 2] })
+  assert.equal(r1.text, "")
+
+  const spaced = '<tool_call>{"name":"Bash","arguments" : {"command":"echo \"x\" {y}","z":[1]}}</tool_call>'
+  const r2 = extractTextBridgeCalls(spaced)
+  assert.equal(r2.calls.length, 1)
+  assert.deepEqual(r2.calls[0].arguments, { command: 'echo "x" {y}', z: [1] })
+})
+
+test("extractTextBridgeCalls：无外层壳的裸 <parameter> 块能还原（issue #54 实拍 2）", () => {
+  const src =
+    '远端分支已随合并自动删除，本地残留分支由看板 worktree 持有，不强行删除。现在更新记忆。 ' +
+    String.raw`<parameter name="arguments">{"file_path":"C:\Users\demo\.config\app\MEMORY.md","limit":10,"offset":1}</parameter>` +
+    ' ' +
+    '<parameter name="name">read</parameter>'
+  const { text, calls } = extractTextBridgeCalls(src, [TOOL_BASH, TOOL_READ])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "read")
+  assert.equal(calls[0].arguments.file_path, String.raw`C:\Users\demo\.config\app\MEMORY.md`)
+  assert.equal(calls[0].arguments.limit, 10)
+  assert.equal(calls[0].arguments.offset, 1)
+  assert.equal(text, "远端分支已随合并自动删除，本地残留分支由看板 worktree 持有，不强行删除。现在更新记忆。")
+})
+
+test("extractTextBridgeCalls：裸 <parameter> 块 name 在前 / 参数类型按 schema 还原", () => {
+  const src =
+    '<parameter name="name">Bash</parameter> ' +
+    '<parameter name="command">ls</parameter> ' +
+    '<parameter name="timeout">5000</parameter>'
+  const { text, calls } = extractTextBridgeCalls(src, [TOOL_BASH, TOOL_READ])
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls", timeout: 5000 } })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：裸 <parameter> 块要过工具名白名单，普通 XML 示例不误伤", () => {
+  const unknown = '<parameter name="arguments">{"command":"ls"}</parameter> <parameter name="name">Evil</parameter>'
+  const r1 = extractTextBridgeCalls(unknown, [TOOL_BASH, TOOL_READ])
+  assert.equal(r1.calls.length, 0)
+  assert.equal(r1.text, unknown)
+
+  // 没有 tools 信息时，不含 arguments 之类参数键的示例不认
+  const xml = '示例：<parameter name="foo">bar</parameter>'
+  const r2 = extractTextBridgeCalls(xml)
+  assert.equal(r2.calls.length, 0)
+  assert.equal(r2.text, xml)
+})
+
+test("extractTextBridgeCalls：没有 tools 信息时，带 arguments 键的裸 <parameter> 组仍可还原", () => {
+  const src = '<parameter name="arguments">{"command":"ls"}</parameter><parameter name="name">Bash</parameter>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls" } })
+  assert.equal(text, "")
+})
+
+// ---------------------------------------------------------------------------
 // 0.20.x tool-bridge 就有的 JSON 容错（v0.21.0 重写 text-bridge 时丢了，issue #50 补回）
 // ---------------------------------------------------------------------------
 
@@ -1339,6 +1420,136 @@ test("restoreTextBridgeResponse：流式 SSE 里正文含 <tool_call> 字样 + �
   })
   assert.ok(content.includes("<tool_call> 块也能还原成 tool_calls"))
   assert.ok(!content.includes('"name":"Bash"'))
+})
+
+// ---------------------------------------------------------------------------
+// 流式增量提取（0.20.x createMidTextExtractor 行为，v0.21.0 重写时丢失）
+// ---------------------------------------------------------------------------
+
+const sseChunk = (delta, finish = null) =>
+  JSON.stringify({
+    id: "x",
+    object: "chat.completion.chunk",
+    model: "m",
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  })
+
+const collectSseFrames = async (src, options = {}) => {
+  const res = new Response(src, { status: 200, headers: { "content-type": "text/event-stream" } })
+  const out = await restoreTextBridgeResponse(res, { wantsStream: true, ...options })
+  const text = await out.text()
+  const frames = []
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("data:")) continue
+    const p = line.slice(5).trim()
+    if (!p || p === "[DONE]") continue
+    frames.push(JSON.parse(p).choices?.[0])
+  }
+  return frames
+}
+
+test("restoreTextBridgeResponse：流式 SSE 普通文本边到边发，不再攒到 finish", async () => {
+  let src = ""
+  for (const piece of ["你好", "！今天", "天气不错。"]) src += `data: ${sseChunk({ content: piece })}\n\n`
+  src += `data: ${sseChunk({}, "stop")}\n\ndata: [DONE]\n\n`
+  const frames = await collectSseFrames(src)
+  const contentFrames = frames.filter((c) => typeof c?.delta?.content === "string" && c.delta.content !== "")
+  assert.ok(contentFrames.length >= 2, `应增量下发，实际 content 帧数: ${contentFrames.length}`)
+  const finishIdx = frames.findIndex((c) => c?.finish_reason)
+  const lastContentIdx = frames.reduce((acc, c, i) => (c?.delta?.content ? i : acc), -1)
+  assert.ok(lastContentIdx >= 0 && lastContentIdx < finishIdx)
+  assert.equal(contentFrames.map((c) => c.delta.content).join(""), "你好！今天天气不错。")
+  assert.equal(frames[finishIdx].finish_reason, "stop")
+})
+
+test("restoreTextBridgeResponse：流式正文 + 中途块——正文先发，块还原成 tool_calls 帧", async () => {
+  const full = '我先查一下。\n<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>'
+  let src = ""
+  for (let i = 0; i < full.length; i += 5) src += `data: ${sseChunk({ content: full.slice(i, i + 5) })}\n\n`
+  src += `data: ${sseChunk({}, "stop")}\n\ndata: [DONE]\n\n`
+  const frames = await collectSseFrames(src)
+  const content = frames.map((c) => c?.delta?.content ?? "").join("")
+  const calls = frames.flatMap((c) => c?.delta?.tool_calls ?? [])
+  assert.equal(content, "我先查一下。")
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].function.name, "Bash")
+  assert.deepEqual(JSON.parse(calls[0].function.arguments), { command: "ls" })
+  const finish = frames.find((c) => c?.finish_reason)
+  assert.equal(finish.finish_reason, "tool_calls")
+  // 正文帧在 tool_calls 帧之前（先到的正文不被块拖住）
+  const firstContentIdx = frames.findIndex((c) => c?.delta?.content)
+  const firstCallsIdx = frames.findIndex((c) => c?.delta?.tool_calls)
+  assert.ok(firstContentIdx >= 0 && firstContentIdx < firstCallsIdx)
+})
+
+test("restoreTextBridgeResponse：流式开头疑似块整段缓冲，finish 前不吐内容帧", async () => {
+  const full = '<tool_call>{"name":"read","arguments":{"path":"/tmp/a.txt"}}</tool_call>'
+  let src = ""
+  for (let i = 0; i < full.length; i += 6) src += `data: ${sseChunk({ content: full.slice(i, i + 6) })}\n\n`
+  src += `data: ${sseChunk({}, "stop")}\n\ndata: [DONE]\n\n`
+  const frames = await collectSseFrames(src)
+  const finish = frames.find((c) => c?.finish_reason)
+  assert.equal(finish.finish_reason, "tool_calls")
+  assert.equal(frames.filter((c) => c?.delta?.content).length, 0)
+  const calls = frames.flatMap((c) => c?.delta?.tool_calls ?? [])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].function.name, "read")
+})
+
+test("restoreTextBridgeResponse：流式正文后接 DSML invoke / 经典格式也能中途还原", async () => {
+  const dsml = '先说一句。\n<|DSML| invoke name="Bash"><|DSML| parameter name="command" string="true">ls</|DSML| parameter></|DSML| invoke>'
+  let src = ""
+  for (let i = 0; i < dsml.length; i += 5) src += `data: ${sseChunk({ content: dsml.slice(i, i + 5) })}\n\n`
+  src += `data: ${sseChunk({}, "stop")}\n\ndata: [DONE]\n\n`
+  const frames = await collectSseFrames(src)
+  const calls = frames.flatMap((c) => c?.delta?.tool_calls ?? [])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].function.name, "Bash")
+  assert.equal(frames.map((c) => c?.delta?.content ?? "").join(""), "先说一句。")
+  assert.equal(frames.find((c) => c?.finish_reason).finish_reason, "tool_calls")
+
+  const classic =
+    "<｜tool▁call▁begin｜>function«Bash»arguments«{\"command\":\"ls\"}»<｜tool▁call▁end｜>"
+  src = ""
+  for (let i = 0; i < classic.length; i += 4) src += `data: ${sseChunk({ content: classic.slice(i, i + 4) })}\n\n`
+  src += `data: ${sseChunk({}, "stop")}\n\ndata: [DONE]\n\n`
+  const frames2 = await collectSseFrames(src)
+  const calls2 = frames2.flatMap((c) => c?.delta?.tool_calls ?? [])
+  assert.equal(calls2.length, 1)
+  assert.equal(calls2[0].function.name, "Bash")
+  assert.deepEqual(JSON.parse(calls2[0].function.arguments), { command: "ls" })
+})
+
+test("restoreTextBridgeResponse：流式正文后接裸 <parameter> 块也能中途还原（issue #54 实拍 2）", async () => {
+  const full =
+    "现在更新记忆。 " +
+    String.raw`<parameter name="arguments">{"file_path":"C:\\Users\\demo\\.config\\app\\MEMORY.md","limit":10,"offset":1}</parameter>` +
+    " " +
+    '<parameter name="name">read</parameter>'
+  let src = ""
+  for (let i = 0; i < full.length; i += 5) src += `data: ${sseChunk({ content: full.slice(i, i + 5) })}\n\n`
+  src += `data: ${sseChunk({}, "stop")}\n\ndata: [DONE]\n\n`
+  const frames = await collectSseFrames(src, { tools: [TOOL_BASH, TOOL_READ] })
+  const content = frames.map((c) => c?.delta?.content ?? "").join("")
+  const calls = frames.flatMap((c) => c?.delta?.tool_calls ?? [])
+  assert.equal(content, "现在更新记忆。")
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].function.name, "read")
+  assert.equal(
+    JSON.parse(calls[0].function.arguments).file_path,
+    String.raw`C:\Users\demo\.config\app\MEMORY.md`,
+  )
+  assert.equal(frames.find((c) => c?.finish_reason).finish_reason, "tool_calls")
+})
+
+test("restoreTextBridgeResponse：流式正文里提到 <parameter 字样不丢字", async () => {
+  const full = "普通说明：<parameter 是不完整标签，后面还有字。"
+  let src = ""
+  for (let i = 0; i < full.length; i += 4) src += `data: ${sseChunk({ content: full.slice(i, i + 4) })}\n\n`
+  src += `data: ${sseChunk({}, "stop")}\n\ndata: [DONE]\n\n`
+  const frames = await collectSseFrames(src, { tools: [TOOL_BASH, TOOL_READ] })
+  assert.equal(frames.map((c) => c?.delta?.content ?? "").join(""), full)
+  assert.equal(frames.flatMap((c) => c?.delta?.tool_calls ?? []).length, 0)
 })
 
 // ---------------------------------------------------------------------------
