@@ -107,6 +107,23 @@ test("prepareTextBridgeRequest：历史 tool_calls / tool 结果摊平成文本"
   assert.equal(out.messages[5].content, "继续")
 })
 
+test("prepareTextBridgeRequest：parallel_tool_calls / functions / function_call / stream_options 一并删除", () => {
+  const json = {
+    model: MODEL,
+    messages: [{ role: "user", content: "hi" }],
+    tools: [TOOL_READ],
+    parallel_tool_calls: false,
+    functions: [{}],
+    function_call: "auto",
+    stream_options: { include_usage: true },
+  }
+  const out = prepareTextBridgeRequest(json)
+  assert.equal(out.parallel_tool_calls, undefined)
+  assert.equal(out.functions, undefined)
+  assert.equal(out.function_call, undefined)
+  assert.equal(out.stream_options, undefined)
+})
+
 test("prepareTextBridgeRequest：tool_choice:none 不注入协议文本，仍删 tools", () => {
   const json = {
     model: MODEL,
@@ -471,6 +488,488 @@ test("prepareTextBridgeRequest：历史 assistant content 里的 </tool_call> �
   assert.equal(out.messages[1].content, "hi")
   assert.equal(out.messages[2].content, "好的。")
   assert.equal(out.messages[3].content, "继续 </tool_call>")
+})
+
+// ---------------------------------------------------------------------------
+// 非法反斜杠转义（issue #50）
+// ---------------------------------------------------------------------------
+
+test("extractTextBridgeCalls：JSON 字符串里的非法反斜杠转义被修复（issue #50 最小复现）", () => {
+  const src = String.raw`<tool_call>{"name":"pwsh","arguments":{"command":"cd E:\docs"}}</tool_call>`
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "pwsh")
+  assert.deepEqual(calls[0].arguments, { command: String.raw`cd E:\docs` })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：未闭合块里的正则 \\s 与路径非法转义被修复（issue #50 实拍 A）", () => {
+  const src = String.raw`<tool_call>{
+  "name": "pwsh",
+  "arguments": {
+    "command": "cd 'E:\docs\_tmp'\nnode -e \"if(/<tool_call\s+name=|tool_call name=\"/.test(b.text)){}\"",
+    "description": "x"
+  }
+}`
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "pwsh")
+  const cmd = calls[0].arguments.command
+  assert.ok(cmd.includes(String.raw`E:\docs\_tmp`))
+  assert.ok(cmd.includes(String.raw`\s+name=`))
+  assert.ok(cmd.includes('\nnode -e "'))
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：属性式块里的非法转义也能还原", () => {
+  const src = String.raw`<tool_call name="Bash">{"command":"grep -P \d+ x"}</tool_call>`
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(calls[0].arguments, { command: String.raw`grep -P \d+ x` })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：无 name 块含非法转义时按 schema 推断仍能还原", () => {
+  const src = String.raw`<tool_call>{"command":"grep -P \s+ x","description":"y"}</tool_call>`
+  const { text, calls } = extractTextBridgeCalls(src, [TOOL_BASH, TOOL_READ])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(calls[0].arguments, { command: String.raw`grep -P \s+ x`, description: "y" })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：修非法转义时不破坏合法转义（\\uXXXX / \\n / \\\"）", () => {
+  const src = String.raw`<tool_call>{"name":"Bash","arguments":{"command":"echo \u4e2d\n\"x\" \s"}}</tool_call>`
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].arguments.command, 'echo 中\n"x" \\s')
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：arguments 是字符串且含非法转义也能解析", () => {
+  const src = String.raw`<tool_call>{"name":"Bash","arguments":"{\"command\":\"grep -P \s+ x\"}"}</tool_call>`
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0].arguments, { command: String.raw`grep -P \s+ x` })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：修不了的非 JSON 块仍原样保留", () => {
+  const src = '<tool_call>{name: "Bash"}</tool_call>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 0)
+  assert.equal(text, '<tool_call>{name: "Bash"}')
+})
+
+// ---------------------------------------------------------------------------
+// 0.20.x tool-bridge 就有的 JSON 容错（v0.21.0 重写 text-bridge 时丢了，issue #50 补回）
+// ---------------------------------------------------------------------------
+
+test("extractTextBridgeCalls：对象 / 数组的尾逗号被去掉（issue #50 回归）", () => {
+  const objCase = '<tool_call>{"name":"Bash","arguments":{"command":"ls",}}</tool_call>'
+  const r1 = extractTextBridgeCalls(objCase)
+  assert.equal(r1.calls.length, 1)
+  assert.deepEqual(r1.calls[0].arguments, { command: "ls" })
+  assert.equal(r1.text, "")
+
+  const arrCase = '<tool_call>{"name":"Bash","arguments":{"command":"ls","rest":[1,2,]}}</tool_call>'
+  const r2 = extractTextBridgeCalls(arrCase)
+  assert.equal(r2.calls.length, 1)
+  assert.deepEqual(r2.calls[0].arguments, { command: "ls", rest: [1, 2] })
+  assert.equal(r2.text, "")
+})
+
+test("extractTextBridgeCalls：去尾逗号不误伤字符串里的 ,}，和非法转义同时出现也能修", () => {
+  const src = String.raw`<tool_call>{"name":"Bash","arguments":{"command":"echo \s \",}\"",}}</tool_call>`
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].arguments.command, 'echo \\s ",}"')
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：字符串内裸引号被转义（旧容错）", () => {
+  const src = '<tool_call>{"name":"Bash","arguments":{"command":"echo "hi" a"}}</tool_call>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].arguments.command, 'echo "hi" a')
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：未闭合块 + 裸引号也能还原（旧容错）", () => {
+  const src = '<tool_call>{"name":"Bash","arguments":{"command":"echo "hi""}}'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].arguments.command, 'echo "hi"')
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：字符串内裸换行 / 裸制表符补成转义（旧容错）", () => {
+  const nl = '<tool_call>{"name":"Bash","arguments":{"command":"echo a\nb"}}</tool_call>'
+  const r1 = extractTextBridgeCalls(nl)
+  assert.equal(r1.calls.length, 1)
+  assert.equal(r1.calls[0].arguments.command, "echo a\nb")
+  assert.equal(r1.text, "")
+
+  const tab = '<tool_call>{"name":"Bash","arguments":{"command":"echo a\tb"}}</tool_call>'
+  const r2 = extractTextBridgeCalls(tab)
+  assert.equal(r2.calls.length, 1)
+  assert.equal(r2.calls[0].arguments.command, "echo a\tb")
+  assert.equal(r2.text, "")
+})
+
+test("extractTextBridgeCalls：\\u 后不是 4 位 hex 的 Windows 路径按非法转义保真", () => {
+  const src = String.raw`<tool_call>{"name":"Bash","arguments":{"command":"type C:\users\demo\a.txt"}}</tool_call>`
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].arguments.command, String.raw`type C:\users\demo\a.txt`)
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：JSON 内多吐闭合括号（}}]}],\"name\"）仍能还原（PR #37 实拍）", () => {
+  const realShot = `<tool_call>{"arguments":{"command":"cd C:/demo/worktrees && git checkout --theirs package.json 2>/dev/null; grep '"version"' package.json | head -1; grep -c '<<<<<<<' package.json","description":"取 main 版本解决冲突","run_in_background":false}}]}],"name":"Bash"}</tool_call>`
+  const { text, calls } = extractTextBridgeCalls(realShot)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.equal(calls[0].arguments.description, "取 main 版本解决冲突")
+  assert.equal(calls[0].arguments.run_in_background, false)
+  assert.ok(calls[0].arguments.command.includes(`grep '"version"' package.json`))
+  assert.equal(text, "")
+
+  // 字符串内部的 {} / [] 不受影响，只剥外层多余闭合符
+  const withBraces = `<tool_call>{"name":"Bash","arguments":{"command":"awk '{print $1}' | grep '[a-z]'"}}}]</tool_call>`
+  const r2 = extractTextBridgeCalls(withBraces)
+  assert.equal(r2.calls.length, 1)
+  assert.equal(r2.calls[0].arguments.command, "awk '{print $1}' | grep '[a-z]'")
+  assert.equal(r2.text, "")
+
+  // 并排对象不得被误合并成一个调用
+  const adjacent = '<tool_call>{"name":"A","arguments":{}},{"name":"B","arguments":{}}</tool_call>'
+  const r3 = extractTextBridgeCalls(adjacent)
+  assert.equal(r3.calls.length, 0)
+  assert.ok(r3.text.includes('{"name":"A","arguments":{}},{"name":"B","arguments":{}}'))
+})
+
+// ---------------------------------------------------------------------------
+// 标签变体（0.20.x tool-bridge 有，v0.21.0 重写 text-bridge 时丢失）
+// ---------------------------------------------------------------------------
+
+test("extractTextBridgeCalls：大小写 / 抖动变体 / <tool invoke> 标签块也能还原", () => {
+  const pairs = [
+    ["<TOOL_CALL>", "</TOOL_CALL>"],
+    ["<Tool_Call>", "</Tool_Call>"],
+    ["<tool_plan_call>", "</tool_plan_call>"],
+    ["<tool invoke>", "</tool invoke>"],
+  ]
+  for (const [o, c] of pairs) {
+    const src = o + '{"name":"Bash","arguments":{"command":"ls"}}' + c
+    const { text, calls } = extractTextBridgeCalls(src)
+    assert.equal(calls.length, 1, o)
+    assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls" } }, o)
+    assert.equal(text, "", o)
+  }
+})
+
+test("extractTextBridgeCalls：变体开标签的未闭合块也能还原", () => {
+  const src = '<TOOL_CALL>{"name":"Bash","arguments":{"command":"ls"}}'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls" } })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：正文孤立的变体闭合标签被剥掉，配对 / 引号里的保留", () => {
+  for (const tag of ["</tool_calls>", "</tool invoke>", "</task_call>", "</task_progress>", "</call_call>"]) {
+    const { text } = extractTextBridgeCalls(`前面 ${tag} 后面`)
+    assert.equal(text, "前面  后面", tag)
+  }
+  // 前文有同名开标签的配对 XML 不剥
+  assert.equal(extractTextBridgeCalls("<tool_calls>hi</tool_calls>").text, "<tool_calls>hi</tool_calls>")
+  // 引号里的字面量不剥
+  assert.equal(extractTextBridgeCalls("`</tool_calls>`").text, "`</tool_calls>`")
+})
+
+test("restoreTextBridgeCompletion：变体开标签的块也能还原成 tool_calls", () => {
+  const json = {
+    choices: [{ message: { content: '<TOOL_CALL>{"name":"Bash","arguments":{"command":"ls"}}</TOOL_CALL>' }, finish_reason: "stop" }],
+  }
+  const out = restoreTextBridgeCompletion(json)
+  assert.equal(out.choices[0].message.tool_calls.length, 1)
+  assert.equal(out.choices[0].message.tool_calls[0].function.name, "Bash")
+})
+
+// ---------------------------------------------------------------------------
+// 属性式开标签（0.20.x scanToolOpenTag / parseAttributeToolCall，v0.21.0 丢失）
+// ---------------------------------------------------------------------------
+
+test("extractTextBridgeCalls：属性直接作参数 <tool_call name=\"Bash\" command=\"ls\">", () => {
+  const { text, calls } = extractTextBridgeCalls('<tool_call name="Bash" command="ls">')
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls" } })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：arguments / parameters 属性展开成参数表（三种引号写法）", () => {
+  const shapes = [
+    String.raw`<tool_call name="Bash" arguments="{\"command\":\"ls\"}">`,
+    '<tool_call name="Bash" arguments="{"command":"ls"}">',
+    '<tool_call name="Bash" arguments={"command":"ls"}>',
+    `<tool_call name="Bash" parameters='{"command":"ls"}'>`,
+  ]
+  for (const src of shapes) {
+    const { text, calls } = extractTextBridgeCalls(src)
+    assert.equal(calls.length, 1, src)
+    assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls" } }, src)
+    assert.equal(text, "", src)
+  }
+})
+
+test("extractTextBridgeCalls：属性值里带 > / < 不再被正则截断", () => {
+  for (const cmd of ["echo a > b", "echo a < b"]) {
+    const src = `<tool_call name="Bash" arguments="{"command":"${cmd}"}">`
+    const { text, calls } = extractTextBridgeCalls(src)
+    assert.equal(calls.length, 1, src)
+    assert.deepEqual(calls[0], { name: "Bash", arguments: { command: cmd } }, src)
+    assert.equal(text, "", src)
+  }
+})
+
+test("extractTextBridgeCalls：开标签漏写收尾 > 时仍能还原并吞掉闭合标签", () => {
+  const src = '<tool_call name="Bash" arguments={"command":"ls"}\n</tool_call>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls" } })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：<tool invoke> 属性式路径也能还原", () => {
+  const src = '<tool invoke name="Bash" command="ls"></tool invoke>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls" } })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：属性 + JSON body 合并（body 优先）", () => {
+  const src = '<tool_call name="Bash" description="d">{"command":"ls"}</tool_call>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { name: "Bash", arguments: { description: "d", command: "ls" } })
+  assert.equal(text, "")
+})
+
+// ---------------------------------------------------------------------------
+// JSON 载荷容错（0.20.x parseCallPayload 口径，v0.21.0 丢失）
+// ---------------------------------------------------------------------------
+
+test("extractTextBridgeCalls：tool_name / tool 顶层键别名也能识别", () => {
+  for (const key of ["tool_name", "tool"]) {
+    const src = `<tool_call>{"${key}":"Bash","arguments":{"command":"ls"}}</tool_call>`
+    const { text, calls } = extractTextBridgeCalls(src)
+    assert.equal(calls.length, 1, key)
+    assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls" } }, key)
+    assert.equal(text, "", key)
+  }
+})
+
+test("extractTextBridgeCalls：参数散落外壳顶层时补进 arguments（arguments 内优先）", () => {
+  const tools = [
+    {
+      type: "function",
+      function: {
+        name: "Write",
+        parameters: {
+          type: "object",
+          properties: { file_path: { type: "string" }, content: { type: "string" } },
+        },
+      },
+    },
+  ]
+  const v1 = '<tool_call>{"name":"Write","file_path":"/tmp/a.py","arguments":{"content":"print(1)"}}</tool_call>'
+  const r1 = extractTextBridgeCalls(v1, tools)
+  assert.deepEqual(r1.calls[0].arguments, { file_path: "/tmp/a.py", content: "print(1)" })
+  const v2 = '<tool_call>{"name":"Write","file_path":"/tmp/a.py","content":"print(1)"}</tool_call>'
+  const r2 = extractTextBridgeCalls(v2, tools)
+  assert.deepEqual(r2.calls[0].arguments, { file_path: "/tmp/a.py", content: "print(1)" })
+  const v3 = '<tool_call>{"name":"W","file_path":"/outer","arguments":{"file_path":"/inner"}}</tool_call>'
+  assert.equal(extractTextBridgeCalls(v3).calls[0].arguments.file_path, "/inner")
+})
+
+test("extractTextBridgeCalls：多键 / args / input 壳按 schema 拆；schema 声明同名参数时不拆", () => {
+  const tools = [
+    {
+      type: "function",
+      function: {
+        name: "Bash",
+        parameters: { type: "object", properties: { command: { type: "string" }, description: { type: "string" } } },
+      },
+    },
+  ]
+  const multi = '<tool_call>{"name":"Bash","arguments":{"arguments":{"command":"ls"},"description":"d"}}</tool_call>'
+  const r1 = extractTextBridgeCalls(multi, tools)
+  assert.deepEqual(r1.calls[0].arguments, { command: "ls", description: "d" })
+  for (const key of ["args", "input", "parameters"]) {
+    const src = `<tool_call>{"name":"Bash","arguments":{"${key}":{"command":"ls"}}}</tool_call>`
+    const r = extractTextBridgeCalls(src, tools)
+    assert.deepEqual(r.calls[0].arguments, { command: "ls" }, key)
+  }
+  // schema 里真声明了 arguments 参数 → 是参数，不是壳
+  const echoTools = [
+    { type: "function", function: { name: "Echo", parameters: { type: "object", properties: { arguments: { type: "object" } } } } },
+  ]
+  const declared = '<tool_call>{"name":"Echo","arguments":{"arguments":{"x":1}}}</tool_call>'
+  assert.deepEqual(extractTextBridgeCalls(declared, echoTools).calls[0].arguments, { arguments: { x: 1 } })
+})
+
+test("extractTextBridgeCalls：```json 围栏包着的块也能还原（闭合 / 未闭合）", () => {
+  const closed = '<tool_call>\n```json\n{"name":"Bash","arguments":{"command":"ls"}}\n```\n</tool_call>'
+  const r1 = extractTextBridgeCalls(closed)
+  assert.equal(r1.calls.length, 1)
+  assert.deepEqual(r1.calls[0], { name: "Bash", arguments: { command: "ls" } })
+  assert.equal(r1.text, "")
+
+  const unclosed = '<tool_call>\n```json\n{"name":"Bash","arguments":{"command":"ls"}}\n```'
+  const r2 = extractTextBridgeCalls(unclosed)
+  assert.equal(r2.calls.length, 1)
+  assert.deepEqual(r2.calls[0], { name: "Bash", arguments: { command: "ls" } })
+  assert.equal(r2.text, "")
+})
+
+test("extractTextBridgeCalls：奇数裸引号失步兜底（cd \\\"C:/demo/proj\" && git status）", () => {
+  const src = String.raw`<tool_call>{"name":"Bash","arguments":{"command":"cd \"C:/demo/proj" && git status","description":"inspect"}}</tool_call>`
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].arguments.command, 'cd "C:/demo/proj" && git status')
+  assert.equal(calls[0].arguments.description, "inspect")
+  assert.equal(text, "")
+})
+
+// ---------------------------------------------------------------------------
+// 工具名白名单（0.20.x filterKnownToolNames，v0.21.0 丢失）
+// ---------------------------------------------------------------------------
+
+test("extractTextBridgeCalls：不在本轮 tools 里的工具名调用被过滤（块也剥掉）", () => {
+  const src = '<tool_call>{"name":"NotExist","arguments":{"command":"ls"}}</tool_call>'
+  const r = extractTextBridgeCalls(src, [TOOL_BASH])
+  assert.equal(r.calls.length, 0)
+  assert.equal(r.text, "")
+  // 不传 tools 不过滤
+  assert.equal(extractTextBridgeCalls(src).calls.length, 1)
+  // 在白名单里的正常保留
+  const ok = '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>'
+  assert.equal(extractTextBridgeCalls(ok, [TOOL_BASH]).calls.length, 1)
+})
+
+test("restoreTextBridgeCompletion：未知工具名被过滤后不生成 tool_calls，块从正文剥掉", () => {
+  const json = {
+    choices: [
+      { message: { content: '前面 <tool_call>{"name":"NotExist","arguments":{}}</tool_call> 后面' }, finish_reason: "stop" },
+    ],
+  }
+  const out = restoreTextBridgeCompletion(json, [TOOL_BASH])
+  assert.equal(out.choices[0].message.tool_calls, undefined)
+  assert.equal(out.choices[0].message.content, "前面  后面")
+  assert.equal(out.choices[0].finish_reason, "stop")
+})
+
+// ---------------------------------------------------------------------------
+// 历史 DSML 泄漏清洗（0.20.x sanitizeLeakedHistory，v0.21.0 丢失）
+// ---------------------------------------------------------------------------
+
+test("prepareTextBridgeRequest：assistant 历史里的 DSML 泄漏标记被清洗（字符串 / content 数组）", () => {
+  const leaked =
+    '历史泄漏：<|DSML| invoke name="Bash"><|DSML| parameter name="command" string="true">ls</|DSML| parameter></|DSML| invoke> 结束'
+  const out = prepareTextBridgeRequest({ messages: [{ role: "assistant", content: leaked }] })
+  assert.equal(out.messages[1].content, "历史泄漏： 结束")
+
+  const arr = prepareTextBridgeRequest({
+    messages: [{ role: "assistant", content: [{ type: "text", text: leaked }] }],
+  })
+  assert.equal(arr.messages[1].content[0].text, "历史泄漏： 结束")
+
+  // 不含 DSML 的正文原样（讨论 <tool_call> 协议不误伤）
+  const normal = prepareTextBridgeRequest({
+    messages: [{ role: "assistant", content: "我们在讨论 <tool_call> 协议的写法" }],
+  })
+  assert.equal(normal.messages[1].content, "我们在讨论 <tool_call> 协议的写法")
+})
+
+// ---------------------------------------------------------------------------
+// DSML 经典格式 / 放宽 invoke / 参数类型还原 / 孤儿 parameter 合并
+// （0.20.x parseDsmlInvokes 口径，v0.21.0 丢失）
+// ---------------------------------------------------------------------------
+
+test("extractTextBridgeCalls：DSML 经典原生格式（interleaved + «…» 载荷）还原", () => {
+  const OPEN = "<｜tool▁call▁begin｜>"
+  const END = "<｜tool▁call▁end｜>"
+  const src = `前 ${OPEN}function«Bash»arguments«{"command":"ls"}»${END} 后`
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls" } })
+  assert.equal(text, "前  后")
+})
+
+test("extractTextBridgeCalls：全角竖线 DSML invoke（不写字面 DSML）也能还原", () => {
+  const src =
+    '<｜tool▁invoke name="Bash"><｜tool▁parameter name="command" string="true">ls</｜tool▁parameter></｜tool▁invoke>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls" } })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：DSML 参数按 schema 类型还原（number / boolean / string）", () => {
+  const tools = [
+    {
+      type: "function",
+      function: {
+        name: "Bash",
+        parameters: {
+          type: "object",
+          properties: {
+            command: { type: "string" },
+            timeout: { type: "number" },
+            verbose: { type: "boolean" },
+          },
+        },
+      },
+    },
+  ]
+  const src =
+    '<|DSML| invoke name="Bash"><|DSML| parameter name="command" string="true">123</|DSML| parameter>' +
+    '<|DSML| parameter name="timeout">600000</|DSML| parameter>' +
+    '<|DSML| parameter name="verbose">true</|DSML| parameter></|DSML| invoke>'
+  const { calls } = extractTextBridgeCalls(src, tools)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0].arguments, { command: "123", timeout: 600000, verbose: true })
+})
+
+test("extractTextBridgeCalls：孤立 DSML parameter 块并进唯一调用", () => {
+  const tools = [
+    {
+      type: "function",
+      function: {
+        name: "Bash",
+        parameters: { type: "object", properties: { command: { type: "string" }, timeout: { type: "number" } } },
+      },
+    },
+  ]
+  const src =
+    '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call> <｜tool▁parameter name="timeout">5000</｜tool▁parameter>'
+  const { text, calls } = extractTextBridgeCalls(src, tools)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0].arguments, { command: "ls", timeout: 5000 })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：<tool_call> JSON 中途切 DSML parameter 混合形态还原（旧实拍）", () => {
+  const src = "<tool_call>{\"name\":\"Bash</\uff5c \uff5cDSML\uff5c \uff5cparameter> <\uff5c \uff5cDSML\uff5c \uff5cparameter name=\"arguments\" string=\"true\">{\"command\":\"cd /demo/proj && grep -n \"_RETAIN_SECONDS\\\\|retain\\\\|Path(\" server_py/media.py | head -20; echo '=== \u4fdd\u5b58\u8def\u5f84 ==='; grep -n \"def .*save\\\\|mkdir\" server_py/media.py | head -12\",\"description\":\"\u627e\u914d\u56fe\u843d\u76d8\u8def\u5f84\"}</\uff5c \uff5cDSML\uff5c \uff5cparameter> </\uff5c \uff5cDSML\uff5c \uff5cinvoke> </\uff5c \uff5cDSML\uff5c \uff5ccalls>"
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.equal(calls[0].arguments.description, "找配图落盘路径")
+  assert.ok(calls[0].arguments.command.includes("_RETAIN_SECONDS"))
+  assert.equal(text, "")
 })
 
 test("extractTextBridgeCalls：闭合块尾的幻觉闭合标签被吞掉（issue #41）", () => {

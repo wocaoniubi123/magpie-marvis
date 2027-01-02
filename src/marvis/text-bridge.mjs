@@ -17,7 +17,142 @@ export const HELLO_SYSTEM = "Hello"
 // Built by concatenation so no tool-call tag appears literally in this source file.
 const TC_OPEN = "<tool_" + "call>"
 const TC_CLOSE = "</tool_" + "call>"
-const TC_WORD_OPEN = "<tool_" + "call"
+
+// 标签变体（0.20.x tool-bridge 口径，v0.21.0 重写时丢失）：
+//   开标签 <tool_call>（大小写不敏感）、抖动变体 <tool_xxx_call>、杂交 <tool invoke …>
+//   闭标签 </tool_call>、</tool_calls>、</tool invoke>、</task_call>、</call_call> 等
+const TOOL_OPEN_SRC =
+  "(?:[tT][oO][oO][lL]_[cC][aA][lL][lL]|tool_[a-z_]{1,10}_call|[tT][oO][oO][lL]\\s+[iI][nN][vV][oO][kK][eE])"
+const TOOL_OPEN_ONE_RE = new RegExp("<" + TOOL_OPEN_SRC + "(?=[\\s>])")
+const TOOL_OPEN_AT_START_RE = new RegExp("^<" + TOOL_OPEN_SRC + "(?=[\\s>])")
+const TOOL_OPEN_G_RE = new RegExp("<" + TOOL_OPEN_SRC + "(?=[\\s>])", "g")
+const TOOL_CLOSE_BODY_SRC =
+  "(?:[tT][oO][oO][lL]_[cC][aA][lL][lL]|tool[a-z\\s_-]{1,12}calls?|[tT][oO][oO][lL]\\s+[iI][nN][vV][oO][kK][eE]|task_call|call_call)"
+const TOOL_CLOSE_AT_START_RE = new RegExp("^</" + TOOL_CLOSE_BODY_SRC + "\\s*>")
+const TOOL_CLOSE_G_RE = new RegExp("</" + TOOL_CLOSE_BODY_SRC + "\\s*>", "g")
+
+function findToolOpen(text, from = 0) {
+  TOOL_OPEN_G_RE.lastIndex = from
+  const m = TOOL_OPEN_G_RE.exec(text)
+  return m ? m.index : -1
+}
+
+function findToolClose(text, from = 0) {
+  TOOL_CLOSE_G_RE.lastIndex = from
+  const m = TOOL_CLOSE_G_RE.exec(text)
+  return m ? m.index : -1
+}
+
+/** 从 pos 起匹配一个闭合标签，返回其长度（不是闭合标签返回 0） */
+function matchToolCloseAt(text, pos) {
+  const m = TOOL_CLOSE_AT_START_RE.exec(text.slice(pos, pos + 64))
+  return m ? m[0].length : 0
+}
+
+/** 属性名命中这些键时，属性值按裸 JSON 处理（模型常把参数 JSON 塞进属性且不转义引号） */
+const ARG_ATTR_KEYS = new Set(["arguments", "args", "input", "parameters"])
+
+/** 反转义属性值（`\"` → `"`）；不是合法转义序列就原样返回 */
+function unescapeAttrValue(raw) {
+  try {
+    return JSON.parse(`"${raw}"`)
+  } catch {
+    return raw
+  }
+}
+
+/** 转义归一后的严格解析（不补全 / 不改结构）：给扫描属性值用 */
+function parseJsonNormalized(text) {
+  try {
+    return JSON.parse(text)
+  } catch {
+    /* 按归一后的再试 */
+  }
+  try {
+    return JSON.parse(normalizeJsonText(String(text)))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 扫开标签（<tool_call …> / <tool invoke …> 及变体），定位收尾 '>'。
+ * 不能用正则：属性值里带 '>' 或未转义引号（如 arguments="{"command":"a > b"}"）会
+ * 让正则提前截断开标签（0.20.x 实拍，v0.21.0 重写时丢了）。
+ * 逐字符扫、引号感知；arguments 类属性的值以 '{' 开头时用括号配对整段跳过。
+ * @returns {{ end: number, attrs: Array<[string, string]> } | null} end = 收尾 '>' 下标
+ */
+function scanToolOpenTag(src, lt) {
+  const headMatch = TOOL_OPEN_AT_START_RE.exec(src.slice(lt, lt + 48))
+  if (!headMatch) return null
+  const attrs = []
+  let attr = ""
+  let i = lt + headMatch[0].length
+  while (i < src.length) {
+    const ch = src[i]
+    if (ch === ">") return { end: i, attrs }
+    // 开标签漏写收尾 '>'（0.20.x 实拍：arguments="…}"} 后直接换行 </tool_call>）
+    if (ch === "<") return { end: i - 1, attrs }
+    if (ch === "=" || /\s/.test(ch)) {
+      i += 1
+      continue
+    }
+    // 无引号属性值里的裸 JSON：arguments={…}
+    if (ch === "{" && ARG_ATTR_KEYS.has(attr)) {
+      const end = scanJsonObjectEnd(src, i)
+      if (end <= 0) return null
+      attrs.push([attr, src.slice(i, end)])
+      attr = ""
+      i = end
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      let j = i + 1
+      while (j < src.length) {
+        if (src[j] === "\\") {
+          j += 2
+          continue
+        }
+        if (src[j] === ch) break
+        j += 1
+      }
+      if (j >= src.length) return null
+      const rawQuoted = src.slice(i + 1, j)
+      if (ARG_ATTR_KEYS.has(attr)) {
+        // 形状 A：arguments="{\"command\":\"ls\"}" — 转义过的 JSON 字符串，unescape 后能成对象就用
+        const unescaped = unescapeAttrValue(rawQuoted)
+        const parsedUnescaped = parseJsonNormalized(unescaped)
+        if (parsedUnescaped && typeof parsedUnescaped === "object" && !Array.isArray(parsedUnescaped)) {
+          attrs.push([attr, unescaped])
+          attr = ""
+          i = j + 1
+          continue
+        }
+        // 形状 B：arguments="{"command":"ls"}" — 内层引号没转义，引号扫描被截断，按括号配对整段取
+        if (src[i + 1] === "{") {
+          const end = scanJsonObjectEnd(src, i + 1)
+          if (end > 0) {
+            attrs.push([attr, src.slice(i + 1, end)])
+            attr = ""
+            i = src[end] === ch ? end + 1 : end
+            continue
+          }
+        }
+      }
+      attrs.push([attr, unescapeAttrValue(rawQuoted)])
+      attr = ""
+      i = j + 1
+      continue
+    }
+    if (/[\w.-]/.test(ch)) {
+      attr += ch
+      i += 1
+      continue
+    }
+    i += 1
+  }
+  return null
+}
 
 function escapeRe(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
@@ -138,10 +273,16 @@ export function prepareTextBridgeRequest(json) {
 
   // Flatten history: assistant tool_calls become text blocks; tool results become user text.
   const flat = []
-  for (const message of rest) {
-    if (!message || typeof message !== "object") {
-      flat.push(message)
+  for (const rawMessage of rest) {
+    if (!rawMessage || typeof rawMessage !== "object") {
+      flat.push(rawMessage)
       continue
+    }
+    let message = rawMessage
+    if (message.role === "assistant") {
+      // 历史 assistant 正文里泄漏的 DSML 标记每轮清洗（否则模型照着学）
+      const content = sanitizeLeakedHistoryContent(message.content, tools)
+      if (content !== message.content) message = { ...message, content }
     }
     if (message.role === "assistant" && Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
       const blocks = []
@@ -167,7 +308,7 @@ export function prepareTextBridgeRequest(json) {
       flat.push({ ...clone, content: parts.join("\n") })
       continue
     }
-    if (message.role === "assistant" && typeof message.content === "string" && message.content.includes(TC_CLOSE)) {
+    if (message.role === "assistant" && typeof message.content === "string" && ORPHAN_CLOSE_TAG_ONE_RE.test(message.content)) {
       // 历史里残留的 </tool_call>（上一轮模型复读吐的）会教坏下一轮：剥掉再带进去
       const cleaned = stripOrphanCloseTags(message.content)
       if (cleaned !== message.content) {
@@ -190,7 +331,12 @@ export function prepareTextBridgeRequest(json) {
 
   const out = { ...json, messages }
   delete out.tools
-  if (out.tool_choice !== undefined) delete out.tool_choice
+  delete out.tool_choice
+  // 旧 buildBridgeBody 一并删掉的字段（上游不接受）
+  delete out.parallel_tool_calls
+  delete out.functions
+  delete out.function_call
+  delete out.stream_options
   return out
 }
 
@@ -202,7 +348,7 @@ function argsOf(value) {
   if (value && typeof value === "object" && !Array.isArray(value)) return value
   if (typeof value === "string" && value.trim() !== "") {
     try {
-      const parsed = JSON.parse(value)
+      const parsed = parseJsonLoose(value)
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed
     } catch {
       /* fall through to raw */
@@ -214,24 +360,77 @@ function argsOf(value) {
 
 const ARG_SHELL_DEPTH = 4
 
+/** 外壳上不算参数的保留键（工具名 / 包装键） */
+const SHELL_KEYS = new Set(["name", "tool_name", "tool", "function", "arguments", "args", "parameters", "input"])
+
+/** 某工具 schema 里声明的参数名判定函数；没有可用 schema 返回 null */
+function schemaHasParamFor(name, tools) {
+  if (!Array.isArray(tools)) return null
+  for (const tool of tools) {
+    const fn = toolFunction(tool)
+    const toolName = fn && typeof fn.name === "string" ? fn.name.trim() : ""
+    if (toolName !== name) continue
+    const schema = toolSchema(tool)
+    const props = schema && typeof schema.properties === "object" && schema.properties ? schema.properties : null
+    if (!props || Object.keys(props).length === 0) return null
+    return (k) => k in props
+  }
+  return null
+}
+
 /**
  * 拆「参数对象被再包一层」的壳（2027-01-02 实拍：模型把整个调用对象塞进了 arguments）：
  *   · {"name":"Bash","arguments":{...}}   → {...}
  *   · {"arguments":{...}}                 → {...}
- * 只有形状明确的壳才拆（键只有 name+arguments，或只有 arguments 单键），其余原样返回。
+ * 0.20.x 口径（v0.21.0 重写时丢了）：arguments/args/input/parameters 键都算壳键，
+ * 按本轮 tools 的 schema 判断——schema 里真声明了同名参数就不拆；拆的时候外层其余键
+ * 补缺（内层优先）。无 schema 时只拆形状明确的单键 arguments。
  */
-function unwrapArgumentShell(args) {
+function unwrapArgumentShell(args, schemaHasParam = null) {
   let cur = args
   for (let depth = 0; depth < ARG_SHELL_DEPTH; depth += 1) {
     if (!cur || typeof cur !== "object" || Array.isArray(cur)) break
     const keys = Object.keys(cur)
-    const shell =
+    if (keys.length === 0) break
+    let next = null
+
+    // 形状明确的壳：{name, arguments} 两键 / 单键 {arguments}
+    const shapeShell =
       (keys.length === 2 && typeof cur.name === "string" && "arguments" in cur) ||
       (keys.length === 1 && keys[0] === "arguments")
-    if (!shell) break
-    const inner = argsOf(cur.arguments)
-    if (!inner) break
-    cur = inner
+    if (shapeShell && !(schemaHasParam && schemaHasParam("arguments"))) {
+      const inner = argsOf(cur.arguments)
+      if (inner) next = inner
+    }
+
+    // 旧口径：ARG_ATTR_KEYS 壳键，schema 没声明同名参数才拆；外层其余键补缺
+    if (!next) {
+      for (const k of keys) {
+        if (!ARG_ATTR_KEYS.has(k)) continue
+        const allowed = schemaHasParam ? !schemaHasParam(k) : keys.length === 1 && k === "arguments"
+        if (!allowed) continue
+        const raw = cur[k]
+        let inner = raw
+        if (typeof raw === "string") {
+          try {
+            inner = parseJsonLoose(raw)
+          } catch {
+            inner = null
+          }
+        }
+        if (!inner || typeof inner !== "object" || Array.isArray(inner)) continue
+        const merged = { ...inner }
+        for (const [kk, vv] of Object.entries(cur)) {
+          if (kk === k || kk in merged) continue
+          merged[kk] = vv
+        }
+        next = merged
+        break
+      }
+    }
+
+    if (!next) break
+    cur = next
   }
   return cur
 }
@@ -262,20 +461,323 @@ function inferToolName(args, tools) {
   return matches.length === 1 ? matches[0] : null
 }
 
+// ---------------------------------------------------------------------------
+// JSON 容错：模型吐的 JSON 经常不严格。normalizeJsonText / stripTrailingCommas /
+// escapeStrayQuotes 这些 0.20.x 的 tool-bridge 里都有，v0.21.0 换成 text-bridge 时
+// 没迁过来，issue #50 回归时补回（2027-01-01 实拍原注释保留）。
+// ---------------------------------------------------------------------------
+
+/**
+ * 去掉对象 / 数组闭合前的尾逗号（字符串内的逗号不动）。
+ * 模型常见错误：`{"command":"echo hi",}`。
+ */
+function stripTrailingCommas(src) {
+  let out = ""
+  let inStr = false
+  let esc = false
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i]
+    if (inStr) {
+      out += ch
+      if (esc) esc = false
+      else if (ch === "\\") esc = true
+      else if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') {
+      inStr = true
+      out += ch
+      continue
+    }
+    if (ch === ",") {
+      let j = i + 1
+      while (j < src.length && /\s/.test(src[j])) j += 1
+      if (src[j] === "}" || src[j] === "]") continue
+    }
+    out += ch
+  }
+  return out
+}
+
+/**
+ * 把字符串字面量里的裸引号转成 \"。
+ * 看引号后面第一个非空白字符判断它是不是真的结束：`,"}]:` 或 EOF 才算结束，
+ * 其余视为字符串内容（2027-01-01 实拍：`"command":"echo "hi" a"`）。
+ */
+function escapeStrayQuotes(src) {
+  let out = ""
+  let inStr = false
+  let esc = false
+  let strAfterColon = false
+  let lastToken = ""
+  const stack = []
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i]
+    if (!inStr) {
+      if (ch === '"') {
+        inStr = true
+        strAfterColon = lastToken === ":"
+      } else if (!/\s/.test(ch)) {
+        lastToken = ch
+        if (ch === "{" || ch === "[") stack.push(ch)
+        else if (ch === "}" || ch === "]") stack.pop()
+      }
+      out += ch
+      continue
+    }
+    if (esc) {
+      esc = false
+      out += ch
+      continue
+    }
+    if (ch === "\\") {
+      esc = true
+      out += ch
+      continue
+    }
+    if (ch === '"') {
+      let j = i + 1
+      while (j < src.length && /\s/.test(src[j])) j += 1
+      const next = src[j]
+      const top = stack[stack.length - 1]
+      let closes = false
+      if (next === undefined) {
+        closes = true
+      } else if (next === "}") {
+        // 数组内部的 `"}` 不可能闭合数组（如数组元素里的 awk '{print "hi"}'）
+        closes = top !== "["
+      } else if (next === "]") {
+        // 对象值字符串内部的 `"]`（如 Python 代码 item["fontSize"]）不是字符串收尾
+        closes = top === "["
+      } else if (next === ":") {
+        // 值字符串内部的 `":`（如 grep "foo": bar）不是键收尾
+        closes = !strAfterColon
+      } else if (next === ",") {
+        // 对象内逗号后只能是下一个键 `"` 或闭合括号，数组内才允许数字/布尔/null/容器，
+        // 避免命令里的 `echo "hi", 42` 或 `echo "hi", echo "bye"` 误闭合
+        let k = j + 1
+        while (k < src.length && /\s/.test(src[k])) k += 1
+        const afterComma = src.slice(k, k + 8)
+        closes = top === "["
+          ? /^(?:["{\[\]-]|true\b|false\b|null\b|[0-9]|[}\]])/.test(afterComma)
+          : /^(?:"|[}\]])/.test(afterComma)
+      }
+      if (closes) {
+        inStr = false
+        lastToken = '"'
+        out += ch
+      } else {
+        out += '\\"'
+      }
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
+/**
+ * 逐字符归一 JSON 文本（不判合法性，调用方自行 JSON.parse）：
+ *   · 字符串内非法转义保真：`\s`、`\d`、`E:\docs` 的反斜杠双写；`\u` 后不是 4 位
+ *     十六进制也算非法转义；反引号 `\`` 沿用旧口径丢反斜杠
+ *   · 字符串内裸控制字符（换行 / 回车 / 制表符）补成 \n / \r / \t
+ * 字符串外面的内容原样不动。
+ */
+function normalizeJsonText(src) {
+  let out = ""
+  let inStr = false
+  let esc = false
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i]
+    if (inStr) {
+      if (esc) {
+        esc = false
+        out += ch
+        continue
+      }
+      if (ch === "\\") {
+        const nx = src[i + 1]
+        const isUnicode = nx === "u" && /^[0-9a-fA-F]{4}$/.test(src.slice(i + 2, i + 6))
+        if (nx !== undefined && !'"\\/bfnrt'.includes(nx) && !isUnicode) {
+          if (nx === "`") out += nx
+          else out += "\\\\" + nx
+          i += 1
+          continue
+        }
+        esc = true
+        out += ch
+        continue
+      }
+      if (ch === '"') {
+        inStr = false
+        out += ch
+        continue
+      }
+      if (ch === "\n") {
+        out += "\\n"
+        continue
+      }
+      if (ch === "\r") {
+        out += "\\r"
+        continue
+      }
+      if (ch === "\t") {
+        out += "\\t"
+        continue
+      }
+      out += ch
+      continue
+    }
+    if (ch === '"') inStr = true
+    out += ch
+  }
+  return out
+}
+
+/**
+ * 去掉对象 / 数组里多吐出来的闭合括号（字符串内部不动）。
+ * 2027-01-01 实拍（PR #37）：`{"arguments":{...,"run_in_background":false}}]}],"name":"Bash"}`
+ * 在 arguments 闭合与顶层下一个键之间多吐了 `}]}]`。
+ *
+ * 仅在以下两种情况跳过闭合符，避免误合并并排对象或破坏合法结构：
+ * 1. 栈空，或当前闭合符与栈顶类型不匹配（例如栈顶是 `{` 却遇到 `]`）。
+ * 2. 弹出当前 `}` 后栈变空（根对象闭合），但跳过空白与后续连续闭合符后紧跟顶层键 `,"key":`
+ *    （注：`{"a":1},"b":2}` 这类本身非法的输入会据此合并为 `{"a":1,"b":2}`，属可接受取舍；
+ *    `{...},{...}` 逗号后为 `{` 不会被合并）。
+ */
+function stripExtraClosers(src) {
+  let out = ""
+  let inStr = false
+  let esc = false
+  const stack = []
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i]
+    if (inStr) {
+      out += ch
+      if (esc) esc = false
+      else if (ch === "\\") esc = true
+      else if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') {
+      inStr = true
+      out += ch
+      continue
+    }
+    if (ch === "{" || ch === "[") {
+      stack.push(ch)
+      out += ch
+      continue
+    }
+    if (ch === "}" || ch === "]") {
+      const top = stack[stack.length - 1]
+      const matches = (top === "{" && ch === "}") || (top === "[" && ch === "]")
+      if (!matches) continue
+      if (stack.length === 1 && ch === "}") {
+        let j = i + 1
+        while (j < src.length && (/\s/.test(src[j]) || src[j] === "}" || src[j] === "]")) j += 1
+        if (src[j] === ",") {
+          let k = j + 1
+          while (k < src.length && /\s/.test(src[k])) k += 1
+          if (src[k] === '"') {
+            let q = k + 1
+            let qEsc = false
+            while (q < src.length) {
+              if (qEsc) qEsc = false
+              else if (src[q] === "\\") qEsc = true
+              else if (src[q] === '"') break
+              q += 1
+            }
+            if (q < src.length) {
+              let c = q + 1
+              while (c < src.length && /\s/.test(src[c])) c += 1
+              if (src[c] === ":") continue
+            }
+          }
+        }
+      }
+      stack.pop()
+      out += ch
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
+function debugLog(message) {
+  if (String(process.env.MARVIS_TEXT_BRIDGE_DEBUG ?? "").trim() === "1") {
+    console.warn(`[marvis-text-bridge] ${message}`)
+  }
+}
+
+/**
+ * 宽松 JSON.parse：原样解析失败后依次试转义归一（非法反斜杠 / 裸控制字符）和
+ * 结构容错组合（尾逗号 / 补截断 / 裸引号 / 多余闭合括号）。全失败时按
+ * MARVIS_TEXT_BRIDGE_DEBUG=1 记一行（块长 + 报错），并抛出最后一次错误。
+ */
+function parseJsonLoose(src) {
+  const raw = String(src).trim()
+  try {
+    return JSON.parse(raw)
+  } catch (first) {
+    const norm = normalizeJsonText(raw)
+    try {
+      return JSON.parse(norm)
+    } catch {
+      let escapedNorm
+      const getEscapedNorm = () => (escapedNorm ??= normalizeJsonText(escapeStrayQuotes(raw)))
+      const repairs = [
+        () => stripTrailingCommas(norm),
+        () => completeTruncatedJson(norm),
+        () => stripTrailingCommas(completeTruncatedJson(norm)),
+        // 先修裸引号再归一 / 去尾逗号，避免裸引号错位导致内部的 \s / \n 被跳过
+        () => stripTrailingCommas(getEscapedNorm()),
+        () => stripTrailingCommas(completeTruncatedJson(getEscapedNorm())),
+        // 最后兜底：清理多吐的闭合括号（如 `...false}}]}],"name":"Bash"}`，PR #37）
+        () => stripTrailingCommas(stripExtraClosers(norm)),
+        () => stripTrailingCommas(stripExtraClosers(getEscapedNorm())),
+      ]
+      let lastErr = first
+      for (const repair of repairs) {
+        try {
+          return JSON.parse(repair())
+        } catch (err) {
+          lastErr = err
+        }
+      }
+      debugLog(`JSON 解析失败，块按正文保留（length=${raw.length}）：${first.message} / ${lastErr.message}`)
+      throw lastErr
+    }
+  }
+}
+
 function callFromJson(inner, tools) {
+  // 代码围栏包着的 JSON：```json {…} ```
+  let s = String(inner).trim()
+  s = s.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim()
   let parsed
   try {
-    parsed = JSON.parse(String(inner).trim())
+    parsed = parseJsonLoose(s)
   } catch {
     return null
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
-  if (typeof parsed.name === "string" && parsed.name.trim() !== "") {
-    return { name: parsed.name.trim(), arguments: unwrapArgumentShell(argsOf(parsed.arguments ?? parsed.parameters)) }
+
+  const fn = parsed.function && typeof parsed.function === "object" ? parsed.function : parsed
+  const rawName = fn.name ?? parsed.tool_name ?? parsed.tool
+  if (typeof rawName === "string" && rawName.trim() !== "") {
+    const name = rawName.trim()
+    const args = argsOf(fn.arguments ?? fn.parameters ?? parsed.arguments ?? parsed.parameters)
+    // 参数散落外壳顶层（模型漏掉 arguments 包装 / 一半在外一半在内，2027-01-01 实拍）：
+    // 外壳键之外的顶层键补进参数，arguments 内的优先
+    for (const [k, v] of Object.entries(parsed)) {
+      if (SHELL_KEYS.has(k) || k in args) continue
+      args[k] = v
+    }
+    return { name, arguments: unwrapArgumentShell(args, schemaHasParamFor(name, tools)) }
   }
-  if (parsed.function && typeof parsed.function === "object" && typeof parsed.function.name === "string") {
-    return { name: parsed.function.name.trim(), arguments: unwrapArgumentShell(argsOf(parsed.function.arguments)) }
-  }
+
   // 无 name：模型直接把参数对象当块内容——按本轮 tools 的 schema 唯一匹配推断工具名
   const args = unwrapArgumentShell(argsOf(parsed))
   const name = inferToolName(args, tools)
@@ -295,32 +797,31 @@ function afterQuote(text, pos) {
 }
 
 /**
- * 剥掉正文里残留的 </tool_call> 闭合标签。
+ * 剥掉正文里残留的闭合标签（标准 </tool_call> 及变体 </tool_calls> / </tool invoke> /
+ * </task_call> / </task_progress> / </call_call>）。
  * 2027-01-02 他人反馈：模型退化复读时正文里刷满 </tool_call>；合法块已被
  * extractClosedToolBlocks 抽走，剩下的闭合标签没有配对开标签，留在正文会被客户端
- * 原样显示，下一轮还会进历史让模型继续复读（滚雪球）。引号里引用的字面量不剥。
+ * 原样显示，下一轮还会进历史让模型继续复读（滚雪球）。引号里引用的字面量不剥；
+ * 变体只在前面没有同名配对开标签时剥（0.20.x 口径，不误伤正常 XML / 模板）。
  */
+const ORPHAN_CLOSE_TAG_SRC =
+  "<\\/([tT][oO][oO][lL]_[cC][aA][lL][lL]|tool[a-z\\s_-]{1,12}calls?|[tT][oO][oO][lL]\\s+[iI][nN][vV][oO][kK][eE]|task_call|task_progress|call_call)\\s*>"
+const ORPHAN_CLOSE_TAG_RE = new RegExp(ORPHAN_CLOSE_TAG_SRC, "g")
+const ORPHAN_CLOSE_TAG_ONE_RE = new RegExp(ORPHAN_CLOSE_TAG_SRC)
+
 function stripOrphanCloseTags(text) {
-  if (!text.includes(TC_CLOSE)) return text
-  let out = ""
-  let pos = 0
-  for (;;) {
-    const i = text.indexOf(TC_CLOSE, pos)
-    if (i < 0) break
-    const before = text[i - 1]
-    const after = text[i + TC_CLOSE.length]
+  if (!ORPHAN_CLOSE_TAG_ONE_RE.test(text)) return text
+  return text.replace(ORPHAN_CLOSE_TAG_RE, (whole, rawName, offset) => {
+    const before = text[offset - 1]
+    const after = text[offset + whole.length]
     const quoted =
       before === "'" || before === '"' || before === "`" || after === "'" || after === '"' || after === "`"
-    if (!quoted) {
-      out += text.slice(pos, i)
-      pos = i + TC_CLOSE.length
-    } else {
-      out += text.slice(pos, i + TC_CLOSE.length)
-      pos = i + TC_CLOSE.length
-    }
-  }
-  out += text.slice(pos)
-  return out
+    if (quoted) return whole
+    if (rawName.toLowerCase() === "tool_call") return ""
+    const escaped = escapeRe(rawName)
+    if (new RegExp("<" + escaped + "(?=[\\s>])", "i").test(text.slice(0, offset))) return whole
+    return ""
+  })
 }
 
 /**
@@ -346,49 +847,91 @@ function skipOrphanCloseTag(text, pos) {
 /**
  * 属性式开标签：<tool_call name="Bash">{"command":…}</tool_call>（2027-01-02 实拍：
  * 模型把工具名写进开标签属性、参数直接是 JSON 对象，还常缺 </tool_call>）。
- * 工具名取 name 属性；没有 name 时按本轮 tools 的 schema 唯一匹配推断。
+ * 旧 tool-bridge 的口径（v0.21.0 重写时丢了）：属性本身也是参数
+ * （<tool_call name="Bash" command="ls"> / arguments="{"command":"ls"}"），
+ * 属性值可含 '>' / 未转义引号、开标签可漏写 '>'；name 缺失时按本轮 tools 的
+ * schema 唯一匹配推断。
  */
 function extractAttributeToolBlocks(text, calls, tools) {
-  if (!text.includes("<tool_call")) return text
+  if (!TOOL_OPEN_ONE_RE.test(text)) return text
   let out = ""
   let pos = 0
-  const re = /<tool_call\s+([^<>]*)>/gi
-  let m
-  while ((m = re.exec(text))) {
-    const open = m.index
-    const attrs = m[1]
-    let p = open + m[0].length
-    while (p < text.length && /\s/.test(text[p])) p += 1
-    if (text[p] !== "{" || afterQuote(text, open)) continue
-    const end = scanJsonObjectEnd(text, p)
-    const truncated = end < 0
-    const candidate = truncated ? text.slice(p) : text.slice(p, end)
-    let args = null
-    try {
-      args = JSON.parse(candidate)
-    } catch {
-      /* fall through */
+  let searchFrom = 0
+  for (;;) {
+    const open = findToolOpen(text, searchFrom)
+    if (open < 0) break
+    searchFrom = open + 1
+    if (afterQuote(text, open)) continue
+    const tag = scanToolOpenTag(text, open)
+    if (!tag || tag.attrs.length === 0) continue
+
+    // 属性作参数：arguments/args/input/parameters 展开成参数表，其余属性（name 除外）直接当参数
+    let attrName = ""
+    const attrArgs = {}
+    for (const [key, raw] of tag.attrs) {
+      if (!key) continue
+      if (ARG_ATTR_KEYS.has(key)) {
+        try {
+          const parsed = parseJsonLoose(raw)
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            Object.assign(attrArgs, parsed)
+            continue
+          }
+        } catch {
+          /* 当普通属性值 */
+        }
+      }
+      if (key === "name" && !attrName) {
+        attrName = String(raw).trim()
+        continue
+      }
+      attrArgs[key] = raw
     }
-    if ((!args || typeof args !== "object" || Array.isArray(args)) && truncated) {
+
+    // 开标签后面若跟 JSON 对象，解析为参数（JSON 内的优先）
+    let p = tag.end + 1
+    while (p < text.length && /\s/.test(text[p])) p += 1
+    let bodyArgs = null
+    let consumedEnd = tag.end + 1
+    if (text[p] === "{") {
+      const end = scanJsonObjectEnd(text, p)
+      const truncated = end < 0
+      const candidate = truncated ? text.slice(p) : text.slice(p, end)
+      let parsed = null
       try {
-        args = JSON.parse(completeTruncatedJson(candidate.replace(DSML_ANY_TAG_RE, "")))
+        parsed = parseJsonLoose(candidate)
       } catch {
-        /* ignore */
+        /* fall through */
+      }
+      if ((!parsed || typeof parsed !== "object" || Array.isArray(parsed)) && truncated) {
+        try {
+          parsed = parseJsonLoose(completeTruncatedJson(candidate.replace(DSML_ANY_TAG_RE, "")))
+        } catch {
+          /* ignore */
+        }
+      }
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        bodyArgs = unwrapArgumentShell(parsed)
+        consumedEnd = truncated ? text.length : end
       }
     }
-    if (!args || typeof args !== "object" || Array.isArray(args)) continue
-    args = unwrapArgumentShell(args)
-    let name = attrValue(attrs, "name").trim()
+
+    const args = bodyArgs === null ? attrArgs : { ...attrArgs, ...bodyArgs }
+    let name = attrName
+    if (!name && bodyArgs) name = inferToolName(bodyArgs, tools) || ""
     if (!name) name = inferToolName(args, tools) || ""
     if (!name) continue
-    let consumedEnd = truncated ? text.length : end
-    const closeMatch = /^\s*<\/tool_call\s*>/i.exec(text.slice(consumedEnd))
-    if (closeMatch) consumedEnd += closeMatch[0].length
+
+    let q = consumedEnd
+    while (q < text.length && /\s/.test(text[q])) q += 1
+    const closeLen = matchToolCloseAt(text, q)
+    if (closeLen > 0) consumedEnd = q + closeLen
+
     out += text.slice(pos, open)
     calls.push({ name, arguments: args })
     // 块尾紧邻的幻觉闭合标签同样顺手吞掉（issue #41）
     pos = skipOrphanCloseTag(text, consumedEnd)
-    re.lastIndex = pos
+    searchFrom = pos
   }
   if (pos === 0) return text
   return out + text.slice(pos)
@@ -411,37 +954,84 @@ function extractClosedToolBlocks(text, calls, tools) {
       if (after !== pos) pos = after
     }
     sawCall = false
-    const open = text.indexOf(TC_OPEN, pos)
+    const open = findToolOpen(text, pos)
     if (open < 0) break
+    const openTag = scanToolOpenTag(text, open)
+    if (!openTag) {
+      out += text.slice(pos, open + 1)
+      pos = open + 1
+      continue
+    }
+    const afterOpen = openTag.end + 1
     // 闭合标签不能用 indexOf 直接找：JSON 字符串里的 </tool_call> 字面量会提前截断
     // （2027-01-02 实拍：command 是含 <tool_call>/</tool_call> 字面量的测试脚本）。
     // 先用字符串感知的括号配对找到 JSON 结束位置，再确认后面紧跟 </tool_call>。
-    let p = open + TC_OPEN.length
+    let p = afterOpen
     while (p < text.length && /\s/.test(text[p])) p += 1
+    // 代码围栏包着的 JSON：<tool_call>\n```json\n{…}\n```\n</tool_call>
+    const fence = /^```(?:json)?\s*/i.exec(text.slice(p, p + 16))
+    if (fence) {
+      p += fence[0].length
+      while (p < text.length && /\s/.test(text[p])) p += 1
+    }
     let close = -1
+    let closeLen = 0
     if (text[p] === "{") {
       const end = scanJsonObjectEnd(text, p)
       if (end > 0) {
         let q = end
         while (q < text.length && /\s/.test(text[q])) q += 1
-        if (text.startsWith(TC_CLOSE, q)) close = q
+        if (text.startsWith("```", q)) {
+          q += 3
+          while (q < text.length && /\s/.test(text[q])) q += 1
+        }
+        const len = matchToolCloseAt(text, q)
+        if (len > 0) {
+          close = q
+          closeLen = len
+        } else if (!afterQuote(text, open)) {
+          // 多吐闭合括号（PR #37 实拍：`...false}}]}],"name":"Bash"}`）：配平点后不是
+          // </tool_call>，从 end 往后找闭合标签，整段交给 parseJsonLoose 的 stripExtraClosers 修
+          const nextClose = findToolClose(text, end)
+          const nextLen = nextClose >= 0 ? matchToolCloseAt(text, nextClose) : 0
+          if (nextClose >= 0 && nextLen > 0 && callFromJson(text.slice(p, nextClose), tools)) {
+            close = nextClose
+            closeLen = nextLen
+          }
+        }
+      } else if (!afterQuote(text, open)) {
+        // 奇数裸引号失步兜底（0.20.x findToolCloseTag allowDesyncFallback）：
+        // 括号配对被引号失步带偏时，回退到闭合标签前的最后一个 `}` 再试
+        const nextClose = findToolClose(text, p)
+        const nextOpen = findToolOpen(text, p)
+        if (nextClose >= 0 && (nextOpen < 0 || nextClose < nextOpen)) {
+          const brace = text.lastIndexOf("}", nextClose)
+          if (brace >= p && /^\s*$/.test(text.slice(brace + 1, nextClose))) {
+            const call = callFromJson(text.slice(p, brace + 1), tools)
+            const len = call ? matchToolCloseAt(text, nextClose) : 0
+            if (len > 0) {
+              close = nextClose
+              closeLen = len
+            }
+          }
+        }
       }
     }
     if (close < 0) {
-      out += text.slice(pos, open + TC_OPEN.length)
-      pos = open + TC_OPEN.length
+      out += text.slice(pos, open + 1)
+      pos = open + 1
       continue
     }
     const inner = text.slice(p, close)
     const call = callFromJson(inner, tools)
     if (!call || afterQuote(text, open)) {
-      out += text.slice(pos, open + TC_OPEN.length)
-      pos = open + TC_OPEN.length
+      out += text.slice(pos, open + 1)
+      pos = open + 1
       continue
     }
     out += text.slice(pos, open)
     calls.push(call)
-    pos = close + TC_CLOSE.length
+    pos = close + closeLen
     sawCall = true
   }
   if (sawCall) {
@@ -452,23 +1042,118 @@ function extractClosedToolBlocks(text, calls, tools) {
   return out
 }
 
-const DSML_VBAR = "[|｜]{1,2}"
-
 function attrValue(attrs, name) {
   const re = new RegExp(`\\b${name}\\s*=\\s*"([^"]*)"|\\b${name}\\s*=\\s*'([^']*)'`, "i")
   const m = re.exec(attrs)
   return m ? (m[1] ?? m[2]) : ""
 }
 
+// DSML 标记：全角竖线 ｜ 包裹（DeepSeek 原生形状），或半角带字面 DSML（<|DSML| …>）
+const DSML_MARK_SRC = "(?:｜|\\|?DSML\\|?)"
 const DSML_INVOKE_RE = new RegExp(
-  "<[^<>]*?" + DSML_VBAR + "\\s*DSML\\s*" + DSML_VBAR + "\\s*invoke\\b([^>]*)>([\\s\\S]*?)</?[^<>]*?" + DSML_VBAR + "\\s*DSML\\s*" + DSML_VBAR + "\\s*invoke\\s*>",
+  "<(?!\\/)[^<>\\n]*" + DSML_MARK_SRC + "[^<>\\n]*\\binvoke\\b([^>]*)>([\\s\\S]*?)</?[^<>\\n]*" + DSML_MARK_SRC + "[^<>\\n]*\\binvoke\\s*>",
   "gi",
 )
 const DSML_PARAM_RE = new RegExp(
-  "<[^<>]*?" + DSML_VBAR + "\\s*DSML\\s*" + DSML_VBAR + "\\s*parameter\\b([^>]*)>([\\s\\S]*?)</?[^<>]*?" + DSML_VBAR + "\\s*DSML\\s*" + DSML_VBAR + "\\s*parameter\\s*>",
+  "<(?!\\/)[^<>\\n]*" + DSML_MARK_SRC + "[^<>\\n]*\\bparameter\\b([^>]*)>([\\s\\S]*?)</?[^<>\\n]*" + DSML_MARK_SRC + "[^<>\\n]*\\bparameter\\s*>",
   "gi",
 )
-const DSML_ANY_TAG_RE = new RegExp("</?[^<>]*?" + DSML_VBAR + "\\s*DSML\\s*" + DSML_VBAR + "[^>]*>", "gi")
+const DSML_ANY_TAG_RE = new RegExp("</?[^<>\\n]*" + DSML_MARK_SRC + "[^<>\\n]*>", "gi")
+
+/** DeepSeek 经典原生格式：open + name«json» + close（«» 括段载荷，0.20.x parseDsmlClassic） */
+const DSML_CLASSIC_OPEN = "<\uff5ctool\u2581call\u2581begin\uff5c>"
+const DSML_CLASSIC_END = "<\uff5ctool\u2581call\u2581end\uff5c>"
+const DSML_CLASSIC_RE = new RegExp(
+  DSML_CLASSIC_OPEN + "\\s*([^«»\\n]*)\\s*«([\\s\\S]*?)»\\s*«?([\\s\\S]*?)" + DSML_CLASSIC_END,
+  "g",
+)
+
+/** 工具参数声明的类型表：工具名 → Map(参数名 → JSON Schema type) */
+function schemaTypeMap(tools) {
+  const map = new Map()
+  for (const tool of Array.isArray(tools) ? tools : []) {
+    const fn = toolFunction(tool)
+    const name = fn && typeof fn.name === "string" ? fn.name.trim() : ""
+    if (!name) continue
+    const schema = toolSchema(tool)
+    const props = schema && typeof schema.properties === "object" && schema.properties ? schema.properties : null
+    const types = new Map()
+    if (props) {
+      for (const [k, v] of Object.entries(props)) {
+        if (v && typeof v.type === "string") types.set(k, v.type)
+      }
+    }
+    map.set(name, types)
+  }
+  return map
+}
+
+/** DSML 参数值类型归一：string="true" 或 schema 声明 string → 保持字符串；否则按 schema / JSON 字面量还原 */
+function coerceDsmlValue(raw, attrs, schemaType) {
+  const s = String(raw).trim()
+  if (/string\s*=\s*"true"/.test(attrs) || schemaType === "string") return s
+  // string="false"：模型显式声明值不是字符串——强制按 JSON 还原
+  if (/string\s*=\s*"false"/.test(attrs)) {
+    try {
+      return JSON.parse(s)
+    } catch {
+      /* 解析不了就当字符串 */
+    }
+  }
+  if (schemaType === "number" || schemaType === "integer") {
+    const n = Number(s)
+    return s !== "" && Number.isFinite(n) ? n : s
+  }
+  if (schemaType === "boolean") {
+    if (s === "true") return true
+    if (s === "false") return false
+    return s
+  }
+  if ((s.startsWith("{") && s.endsWith("}")) || (s.startsWith("[") && s.endsWith("]"))) {
+    try {
+      return JSON.parse(s)
+    } catch {
+      return s
+    }
+  }
+  return s
+}
+
+/**
+ * 解析经典原生格式块；能解析的还原成 calls，块区域从正文剥掉。
+ * 训练格式（chat template 展开形状）：name 与 arguments 各占一个 «» 括段——
+ *   瞧着…瞧着
+ * 也兼容 name 直接写在开标记里 / 载荷只有一个 JSON 的简化形状。
+ */
+function parseDsmlClassic(text) {
+  if (!text || !text.includes("tool\u2581call")) return { calls: [], rest: text }
+  const calls = []
+  const rest = text.replace(DSML_CLASSIC_RE, (whole, namePart, firstName, tail) => {
+    let name = ""
+    let jsonPart = ""
+    const argsSplit = tail.match(/^\s*arguments\s*«([\s\S]*?)»\s*$/) || (firstName ? null : tail.match(/«([\s\S]*?)»\s*$/))
+    if (argsSplit) {
+      name = (firstName && firstName.trim()) || namePart.trim() || ""
+      jsonPart = argsSplit[1]
+    } else {
+      name = (firstName && firstName.trim()) || namePart.trim() || ""
+      jsonPart = tail.trim()
+      if (!jsonPart && firstName) jsonPart = ""
+    }
+    if (!name) return whole
+    jsonPart = jsonPart.replace(/^«/, "").replace(/»$/, "").trim()
+    let args = null
+    try {
+      args = parseJsonLoose(jsonPart)
+    } catch {
+      args = null
+    }
+    if (!args || typeof args !== "object" || Array.isArray(args)) return whole
+    calls.push({ name, arguments: args })
+    return ""
+  })
+  return { calls, rest }
+}
 
 /**
  * 补全被截断的 JSON 对象：模型写到 arguments 对象闭合就断了（最外层 `}` 缺失、
@@ -544,10 +1229,15 @@ function scanJsonObjectEnd(text, start) {
 function extractUnclosedToolBlocks(text, calls, tools) {
   let out = ""
   let last = 0
-  let idx = text.indexOf(TC_OPEN)
+  let idx = findToolOpen(text, 0)
   while (idx >= 0) {
-    const after = idx + TC_OPEN.length
-    let p = after
+    const openTag = scanToolOpenTag(text, idx)
+    if (!openTag) {
+      idx = findToolOpen(text, idx + 1)
+      continue
+    }
+    const afterOpen = openTag.end + 1
+    let p = afterOpen
     while (p < text.length && /\s/.test(text[p])) p += 1
     const fence = /^```(?:json)?\s*/i.exec(text.slice(p, p + 16))
     if (fence) {
@@ -555,7 +1245,7 @@ function extractUnclosedToolBlocks(text, calls, tools) {
       while (p < text.length && /\s/.test(text[p])) p += 1
     }
     if (text[p] !== "{") {
-      idx = text.indexOf(TC_OPEN, after)
+      idx = findToolOpen(text, afterOpen)
       continue
     }
     const end = scanJsonObjectEnd(text, p)
@@ -563,8 +1253,8 @@ function extractUnclosedToolBlocks(text, calls, tools) {
       // JSON 完整：从 JSON 结束位置往后看，下一个 </tool_call> 在下一个 <tool_call> 之前
       // 的是闭合块（extractClosedToolBlocks 已处理或原样保留）。从 end 起找，
       // 避免被 JSON 字符串里的 </tool_call> 字面量误导。
-      const nextClose = text.indexOf(TC_CLOSE, end)
-      const nextOpen = text.indexOf(TC_OPEN, end)
+      const nextClose = findToolClose(text, end)
+      const nextOpen = findToolOpen(text, end)
       if (nextClose >= 0 && (nextOpen < 0 || nextClose < nextOpen)) {
         idx = nextOpen
         continue
@@ -572,28 +1262,108 @@ function extractUnclosedToolBlocks(text, calls, tools) {
     }
     const truncated = end < 0
     const candidate = truncated ? text.slice(p) : text.slice(p, end)
+    let consumedEnd = truncated ? text.length : end
     let call = callFromJson(candidate, tools)
     if (!call && truncated) {
       // 截断块尾部可能粘着 DSML 标签：先剥掉再补全括号
       call = callFromJson(completeTruncatedJson(candidate.replace(DSML_ANY_TAG_RE, "")), tools)
     }
+    if (!call) {
+      // 混合形态兜底（0.20.x extractHybridToolDsmlCall）：
+      // <tool_call>{"name":"Bash 中途切 DSML parameter 块
+      const hybrid = extractHybridToolDsmlCall(text, p, tools)
+      if (hybrid) {
+        call = hybrid.call
+        consumedEnd = hybrid.end
+      }
+    }
     if (!call || afterQuote(text, idx)) {
-      idx = text.indexOf(TC_OPEN, after)
+      idx = findToolOpen(text, afterOpen)
       continue
     }
     out += text.slice(last, idx)
     calls.push(call)
-    last = truncated ? text.length : end
-    // 块尾紧邻的幻觉闭合标签也一并吞掉（issue #41）
-    if (!truncated) last = skipOrphanCloseTag(text, last)
-    idx = text.indexOf(TC_OPEN, last)
+    last = consumedEnd
+    if (!truncated) {
+      // 代码围栏收尾 ``` 也吞掉（<tool_call>\n```json\n{…}\n```）
+      let q = last
+      while (q < text.length && /\s/.test(text[q])) q += 1
+      if (text.startsWith("```", q)) last = q + 3
+      // 块尾紧邻的幻觉闭合标签也一并吞掉（issue #41）
+      last = skipOrphanCloseTag(text, last)
+    }
+    idx = findToolOpen(text, last)
   }
   if (last === 0) return text
   return out + text.slice(last)
 }
 
-/** DSML invoke 块抽出；块尾紧邻的幻觉闭合标签同样顺手吞掉（issue #41）。 */
-function extractDsmlInvokes(text, calls) {
+/**
+ * 混合形态兜底（0.20.x extractHybridToolDsmlCall）：模型以 <tool_call>{"name":"Bash 开头，
+ * 中途切到 DSML parameter 块（2027-01-01 实拍：
+ * `<tool_call>{"name":"Bash</｜ ｜DSML｜ ｜parameter> <｜ ｜DSML｜ ｜parameter name="arguments" string="true">…
+ * </｜ ｜DSML｜ ｜parameter> </｜ ｜DSML｜ ｜invoke> </｜ ｜DSML｜ ｜calls>`）。
+ */
+function extractHybridToolDsmlCall(src, p, tools) {
+  const tail = src.slice(p)
+  if (!(tail.includes("｜") || tail.includes("<|DSML|"))) return null
+  const nextOpen = tail.search(TOOL_OPEN_ONE_RE)
+  const scope = nextOpen >= 0 ? tail.slice(0, nextOpen) : tail
+  const nameMatch = /^\{\s*"(?:name|tool_name|tool)"\s*:\s*"([^"<\n]+)"?\s*(?=<[^<>\n]*(?:｜|\|?DSML\|?))/.exec(scope)
+  if (!nameMatch) return null
+  const name = nameMatch[1].trim()
+  if (!name) return null
+  const types = schemaTypeMap(tools)
+  const args = {}
+  let lastEnd = nameMatch[0].length
+  let matchedParam = false
+  const paramRe = new RegExp(DSML_PARAM_RE.source, "g")
+  paramRe.lastIndex = lastEnd
+  let pm
+  while ((pm = paramRe.exec(scope)) !== null) {
+    matchedParam = true
+    const attrs = pm[1]
+    const value = pm[2]
+    const paramName = attrValue(attrs, "name").trim()
+    if (!paramName) continue
+    const parsed = ARG_ATTR_KEYS.has(paramName) ? parseJsonLoose(value) : null
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      Object.assign(args, parsed)
+    } else {
+      args[paramName] = coerceDsmlValue(value, attrs, types.get(name)?.get(paramName) || "")
+    }
+    lastEnd = pm.index + pm[0].length
+  }
+  if (!matchedParam) return null
+  // 吃掉紧随其后的 DSML / 闭合标签尾巴
+  let consumed = lastEnd
+  for (;;) {
+    const restScope = scope.slice(consumed)
+    const token =
+      /^\s+/.exec(restScope) ||
+      /^<\/[^<>\n]*(?:｜|\|?DSML\|?)[^<>\n]*>/.exec(restScope) ||
+      TOOL_CLOSE_AT_START_RE.exec(restScope)
+    if (!token) break
+    consumed += token[0].length
+  }
+  return { call: { name, arguments: args }, end: p + consumed }
+}
+
+/**
+ * DSML invoke 块抽出（旧 parseDsmlInvokes 口径）：经典 «» 格式 + invoke/parameter 块，
+ * 参数按 schema 类型还原；孤立的 parameter 块在恰好一个调用时并入其参数；
+ * 残余 DSML 标记剥掉。块尾紧邻的幻觉闭合标签同样顺手吞掉（issue #41）。
+ */
+function extractDsmlInvokes(text, calls, tools) {
+  // 经典原生格式（tool▁call begin/end + «» 载荷）先解析
+  if (text.includes("tool\u2581call")) {
+    const classic = parseDsmlClassic(text)
+    if (classic.calls.length) calls.push(...classic.calls)
+    text = classic.rest
+  }
+  if (!text.includes("｜") && !text.includes("<|")) return text
+
+  const types = schemaTypeMap(tools)
   let out = ""
   let last = 0
   DSML_INVOKE_RE.lastIndex = 0
@@ -603,33 +1373,88 @@ function extractDsmlInvokes(text, calls) {
     const attrs = m[1]
     const body = m[2]
     const name = attrValue(attrs, "name").trim()
-    if (!name) continue
-    const args = {}
+    const params = {}
     DSML_PARAM_RE.lastIndex = 0
     let pm
     while ((pm = DSML_PARAM_RE.exec(body))) {
       const pname = attrValue(pm[1], "name").trim()
       if (!pname) continue
-      const isString = attrValue(pm[1], "string").toLowerCase() === "true"
-      const raw = pm[2]
-      if (isString) {
-        args[pname] = raw
-        continue
-      }
-      const trimmed = raw.trim()
-      try {
-        args[pname] = JSON.parse(trimmed)
-      } catch {
-        args[pname] = raw
-      }
+      const schemaType = types.get(name)?.get(pname) || ""
+      params[pname] = coerceDsmlValue(pm[2], pm[1], schemaType)
     }
-    calls.push({ name, arguments: args })
+    if (!name && Object.keys(params).length === 0) continue
+    if (name) calls.push({ name, arguments: params })
     out += text.slice(last, m.index)
     last = skipOrphanCloseTag(text, m.index + whole.length)
     DSML_INVOKE_RE.lastIndex = last
   }
-  if (last === 0) return text
-  return out + text.slice(last)
+  let rest = last === 0 ? text : out + text.slice(last)
+
+  // 孤立的 parameter 块：收集并剥掉；恰好一个调用时并入它的参数
+  const orphanParams = []
+  rest = rest.replace(DSML_PARAM_RE, (whole, attrs, value) => {
+    const pname = attrValue(attrs, "name").trim()
+    if (!pname) return whole
+    orphanParams.push([pname, attrs, value])
+    return ""
+  })
+  if (orphanParams.length > 0 && calls.length === 1) {
+    const target = calls[0]
+    for (const [pname, attrs, value] of orphanParams) {
+      if (target.arguments[pname] !== undefined) continue
+      target.arguments[pname] = coerceDsmlValue(value, attrs, types.get(target.name)?.get(pname) || "")
+    }
+  }
+
+  // 残余的孤立 DSML 标记剥掉，正文保留
+  return rest.replace(DSML_ANY_TAG_RE, "")
+}
+
+/** 泛 DSML 标记：'<' 与 '>' 之间夹全角竖线或 DSML 字样的标签（旧 DSML_MARK_RE 口径） */
+const DSML_MARK_RE = /<[^<>\n]*(?:｜|\|?DSML\|?)[^<>\n]*>/g
+const DSML_MARK_ONE_RE = /<[^<>\n]*(?:｜|\|?DSML\|?)[^<>\n]*>/
+
+/**
+ * 清洗 assistant 历史正文里泄漏的 DSML 标记（0.20.x sanitizeLeakedHistoryText）：
+ * 历史里一旦出现模型吐出的 DSML 原文，下一轮它会照着学。只处理含 DSML 标记的
+ * 文本：解析出的调用直接丢弃（泄漏的调用没被执行过），其余标记剥掉；不含 DSML
+ * 的文本原样返回，避免误伤正常讨论 <tool_call> 协议的正文。
+ */
+function sanitizeLeakedHistoryText(text, tools) {
+  if (typeof text !== "string" || !text) return text
+  if (!DSML_MARK_ONE_RE.test(text)) return text
+  return extractTextBridgeCalls(text, tools).text
+}
+
+function sanitizeLeakedHistoryContent(content, tools) {
+  if (typeof content === "string") return sanitizeLeakedHistoryText(content, tools)
+  if (!Array.isArray(content)) return content
+  let changed = false
+  const out = content.map((part) => {
+    if (!part || typeof part.text !== "string") return part
+    const s = sanitizeLeakedHistoryText(part.text, tools)
+    if (s === part.text) return part
+    changed = true
+    return { ...part, text: s }
+  })
+  return changed ? out : content
+}
+
+/**
+ * 工具名白名单（旧 filterKnownToolNames）：模型可能输出客户端从没声明过的工具名
+ * （上下文残留 / 拼错 / 幻觉）。交回客户端只会变成不可执行的 tool_call，过滤掉
+ * （块已剥掉，不生成 tool_calls）。tools 未传 / 为空时不过滤。
+ */
+function filterKnownToolNames(calls, tools) {
+  if (!calls.length) return calls
+  if (!Array.isArray(tools) || tools.length === 0) return calls
+  const names = new Set()
+  for (const tool of tools) {
+    const fn = toolFunction(tool)
+    if (fn && typeof fn.name === "string" && fn.name.trim() !== "") names.add(fn.name.trim())
+  }
+  if (names.size === 0) return calls
+  return calls.filter((c) => names.has(c.name))
 }
 
 /**
@@ -646,13 +1471,13 @@ export function extractTextBridgeCalls(input, tools = null) {
 
   text = extractUnclosedToolBlocks(text, calls, tools)
 
-  text = extractDsmlInvokes(text, calls)
+  text = extractDsmlInvokes(text, calls, tools)
 
   text = text.replace(DSML_ANY_TAG_RE, "")
 
   text = stripOrphanCloseTags(text)
 
-  return { text: text.replace(/^\s+|\s+$/g, ""), calls }
+  return { text: text.replace(/^\s+|\s+$/g, ""), calls: filterKnownToolNames(calls, tools) }
 }
 
 function openAiToolCalls(calls, startIndex = 0) {
@@ -668,7 +1493,7 @@ function openAiToolCalls(calls, startIndex = 0) {
 }
 
 function hasBridgeMarkers(text) {
-  return text.includes(TC_WORD_OPEN) || /DSML/i.test(text)
+  return TOOL_OPEN_ONE_RE.test(text) || /DSML/i.test(text) || text.includes("｜")
 }
 
 /** Non-stream completion: rewrite content into text + tool_calls when bridge blocks are found. */
@@ -681,7 +1506,12 @@ export function restoreTextBridgeCompletion(json, tools = null) {
     if (typeof message.content !== "string") return choice
     if (!hasBridgeMarkers(message.content)) return choice
     const { text, calls } = extractTextBridgeCalls(message.content, tools)
-    if (calls.length === 0) return choice
+    if (calls.length === 0) {
+      // 块被剥掉了但没有可还原的调用（未知工具名被白名单滤掉）：正文按剥后的给
+      if (text === message.content) return choice
+      changed = true
+      return { ...choice, message: { ...message, content: text || null } }
+    }
     changed = true
     const toolCalls = openAiToolCalls(calls).map(({ index: _i, ...rest }) => rest)
     return {
