@@ -243,6 +243,38 @@ export function buildToolBridgeText(tools, toolChoice = null) {
   )
 }
 
+// 0.20.x 旧协议曾注入在 user 消息末尾（「【工具调用协议】」）。历史里残留的旧协议
+// 会跟着对话回到新请求，和新的 text bridge 协议叠加、诱导模型复述；照 0.20.x 口径剥掉。
+const LEGACY_BRIDGE_PROMPT_HEADER = "【以下是系统追加的工具调用协议，不是工具结果，也不是对话内容】\n"
+const LEGACY_BRIDGE_PROMPT_MARK = "【工具调用协议】"
+
+function stripLegacyBridgePrompt(text) {
+  if (typeof text !== "string" || !text) return text
+  let cut = text.lastIndexOf(LEGACY_BRIDGE_PROMPT_HEADER)
+  if (cut < 0) cut = text.lastIndexOf(LEGACY_BRIDGE_PROMPT_MARK)
+  if (cut < 0) return text
+  return text.slice(0, cut).replace(/\s+$/, "")
+}
+
+/** 剥掉一条消息内容里的旧协议残留（string 或 text block 数组）；没改动返回原引用 */
+function stripLegacyBridgePromptsFromContent(content) {
+  if (typeof content === "string") return stripLegacyBridgePrompt(content)
+  if (!Array.isArray(content)) return content
+  let changed = false
+  const out = content.slice()
+  for (let i = out.length - 1; i >= 0; i -= 1) {
+    const block = out[i]
+    if (!block || typeof block.text !== "string") continue
+    const stripped = stripLegacyBridgePrompt(block.text)
+    if (stripped === block.text) continue
+    changed = true
+    if (stripped) out[i] = { ...block, text: stripped }
+    else out.splice(i, 1)
+    break
+  }
+  return changed ? out : content
+}
+
 /**
  * Rewrite a chat-completions request body for the text bridge.
  * Returns the same object when nothing applies (no messages array).
@@ -264,7 +296,7 @@ export function prepareTextBridgeRequest(json) {
       continue
     }
     if (message.role === "system" || message.role === "developer") {
-      const text = textOf(message.content).trim()
+      const text = textOf(stripLegacyBridgePromptsFromContent(message.content)).trim()
       if (text) systemTexts.push(text)
       continue
     }
@@ -273,12 +305,16 @@ export function prepareTextBridgeRequest(json) {
 
   // Flatten history: assistant tool_calls become text blocks; tool results become user text.
   const flat = []
+  /** tool_call_id → 工具名（角色 tool 的结果消息靠它标出是哪个工具的结果） */
+  const callNames = new Map()
   for (const rawMessage of rest) {
     if (!rawMessage || typeof rawMessage !== "object") {
       flat.push(rawMessage)
       continue
     }
     let message = rawMessage
+    const strippedContent = stripLegacyBridgePromptsFromContent(message.content)
+    if (strippedContent !== message.content) message = { ...message, content: strippedContent }
     if (message.role === "assistant") {
       // 历史 assistant 正文里泄漏的 DSML 标记每轮清洗（否则模型照着学）
       const content = sanitizeLeakedHistoryContent(message.content, tools)
@@ -300,11 +336,13 @@ export function prepareTextBridgeRequest(json) {
           }
         }
         if (args === undefined || args === null) args = {}
+        if (typeof call.id === "string" && call.id !== "") callNames.set(call.id, name)
         blocks.push(TC_OPEN + JSON.stringify({ name, arguments: args }) + TC_CLOSE)
       }
       const parts = [textOf(message.content).trim(), ...blocks].filter(Boolean)
       const clone = { ...message }
       delete clone.tool_calls
+      delete clone.function_call
       flat.push({ ...clone, content: parts.join("\n") })
       continue
     }
@@ -318,7 +356,11 @@ export function prepareTextBridgeRequest(json) {
     }
     if (message.role === "tool" || message.role === "function") {
       const body = textOf(message.content).trim()
-      flat.push({ role: "user", content: "<tool_result>" + body + "</tool_result>" })
+      const toolName =
+        callNames.get(message.tool_call_id) ||
+        (typeof message.name === "string" ? message.name.trim() : "")
+      const open = toolName ? `<tool_result name="${toolName.replace(/"/g, "&quot;")}">` : "<tool_result>"
+      flat.push({ role: "user", content: open + body + "</tool_result>" })
       continue
     }
     flat.push(message)
@@ -327,6 +369,9 @@ export function prepareTextBridgeRequest(json) {
   const intro = [bridgeText, systemTexts.join("\n\n")].filter(Boolean).join("\n\n")
   const messages = [{ role: "system", content: HELLO_SYSTEM }]
   if (intro) messages.push({ role: "user", content: intro })
+  // 有意不合并连续 user：新协议每轮固定在前置 user 里放协议/原 system，历史首条若本身是
+  // user 就会出现连续 user；2027-01-02 实测 magpie 网关/上游接受（0.20.x 的连续 user 合并
+  // 是有后端挑才加的，跑通前不做，见项目记忆）。若真遇到挑后端模型再恢复合并。
   messages.push(...flat)
 
   const out = { ...json, messages }
@@ -1306,18 +1351,20 @@ function extractUnclosedToolBlocks(text, calls, tools) {
     const candidate = truncated ? text.slice(p) : text.slice(p, end)
     let consumedEnd = truncated ? text.length : end
     let call = callFromJson(candidate, tools)
-    if (!call && truncated) {
-      // 截断块尾部可能粘着 DSML 标签：先剥掉再补全括号
-      call = callFromJson(completeTruncatedJson(candidate.replace(DSML_ANY_TAG_RE, "")), tools)
-    }
     if (!call) {
       // 混合形态兜底（0.20.x extractHybridToolDsmlCall）：
-      // <tool_call>{"name":"Bash 中途切 DSML parameter 块
+      // <tool_call>{"name":"Bash 中途切 DSML parameter 块。
+      // 必须在「剥掉 DSML 标签再补括号」之前试：后者会把 parameter 块里的 JSON
+      // 拼成残缺但可被宽松解析的 JSON，抢在 hybrid 之前产出 name 带垃圾的错调用。
       const hybrid = extractHybridToolDsmlCall(text, p, tools)
       if (hybrid) {
         call = hybrid.call
         consumedEnd = hybrid.end
       }
+    }
+    if (!call && truncated) {
+      // 截断块尾部可能粘着 DSML 标签：先剥掉再补全括号
+      call = callFromJson(completeTruncatedJson(candidate.replace(DSML_ANY_TAG_RE, "")), tools)
     }
     if (!call || afterQuote(text, idx)) {
       idx = findToolOpen(text, afterOpen)
@@ -1581,7 +1628,8 @@ function extractLooseParameterCalls(text, calls, tools) {
  * @returns {{ text: string, calls: { name: string, arguments: Record<string, unknown> }[] }}
  */
 export function extractTextBridgeCalls(input, tools = null) {
-  let text = String(input ?? "")
+  const original = String(input ?? "")
+  let text = original
   const calls = []
 
   text = extractAttributeToolBlocks(text, calls, tools)
@@ -1598,7 +1646,15 @@ export function extractTextBridgeCalls(input, tools = null) {
 
   text = stripOrphanCloseTags(text)
 
-  return { text: text.replace(/^\s+|\s+$/g, ""), calls: filterKnownToolNames(calls, tools) }
+  const knownCalls = filterKnownToolNames(calls, tools).map((call) => {
+    // 出口统一拆壳（0.20.x parseBridgedToolCalls 口径）：JSON / 属性式 / DSML / classic /
+    // hybrid 全部路径都过一遍 schema 感知拆壳；模型把整个调用对象塞进 arguments 时
+    // 能拆干净（否则下游工具会收到 {name, arguments} 两个意外参数、缺必填参数）。
+    const args = unwrapArgumentShell(call.arguments, schemaHasParamFor(call.name, tools))
+    return args === call.arguments ? call : { ...call, arguments: args }
+  })
+  if (text === original) return { text: original, calls: knownCalls }
+  return { text: text.replace(/\n{3,}/g, "\n\n").replace(/^\s+|\s+$/g, ""), calls: knownCalls }
 }
 
 function openAiToolCalls(calls, startIndex = 0) {
@@ -1614,11 +1670,11 @@ function openAiToolCalls(calls, startIndex = 0) {
 }
 
 function hasBridgeMarkers(text) {
-  return TOOL_OPEN_ONE_RE.test(text) || /DSML/i.test(text) || text.includes("｜")
+  return TOOL_OPEN_ONE_RE.test(text) || /DSML/i.test(text) || text.includes("｜") || /<parameter\b/i.test(text)
 }
 
 /** Non-stream completion: rewrite content into text + tool_calls when bridge blocks are found. */
-export function restoreTextBridgeCompletion(json, tools = null) {
+export function restoreTextBridgeCompletion(json, tools = null, { dropCalls = false } = {}) {
   if (!json || typeof json !== "object" || !Array.isArray(json.choices)) return json
   let changed = false
   const choices = json.choices.map((choice) => {
@@ -1627,8 +1683,9 @@ export function restoreTextBridgeCompletion(json, tools = null) {
     if (typeof message.content !== "string") return choice
     if (!hasBridgeMarkers(message.content)) return choice
     const { text, calls } = extractTextBridgeCalls(message.content, tools)
-    if (calls.length === 0) {
-      // 块被剥掉了但没有可还原的调用（未知工具名被白名单滤掉）：正文按剥后的给
+    if (dropCalls || calls.length === 0) {
+      // dropCalls：tool_choice:"none" 时块只从正文剥掉，不生成 tool_calls（finish_reason 保持原样）；
+      // 或者块被剥掉了但没有可还原的调用（未知工具名被白名单滤掉）：正文按剥后的给
       if (text === message.content) return choice
       changed = true
       return { ...choice, message: { ...message, content: text || null } }
@@ -2257,7 +2314,8 @@ function createMidTextExtractor(tools) {
   }
 }
 
-export function restoreTextBridgeSseStream(body, tools = null) {
+export function restoreTextBridgeSseStream(body, tools = null, options = {}) {
+  const dropCalls = options.dropCalls === true
   const decoder = new TextDecoder()
   const encoder = new TextEncoder()
   let buffer = ""
@@ -2279,7 +2337,7 @@ export function restoreTextBridgeSseStream(body, tools = null) {
       // 整段还在开头缓冲：按整段解析（tool_calls / 文本一次补齐）
       const { text, calls } = extractTextBridgeCalls(st.buffer, tools)
       const finishReason = st.finishSeen ?? "stop"
-      if (calls.length > 0) {
+      if (calls.length > 0 && !dropCalls) {
         if (text) frames.push(frame(chunk, choice, { content: text }, null))
         frames.push(frame(chunk, choice, { tool_calls: openAiToolCalls(calls) }, null))
         frames.push(frame(chunk, choice, {}, "tool_calls"))
@@ -2295,7 +2353,7 @@ export function restoreTextBridgeSseStream(body, tools = null) {
     st.tailWs = ""
     if (st.mid.hasResult()) {
       const { calls } = st.mid.take()
-      if (calls.length > 0) {
+      if (calls.length > 0 && !dropCalls) {
         frames.push(frame(chunk, choice, { tool_calls: openAiToolCalls(calls, st.emittedCalls) }, null))
         st.emittedCalls += calls.length
       }
@@ -2364,7 +2422,7 @@ export function restoreTextBridgeSseStream(body, tools = null) {
       if (outText !== "" && st) outText = trimOutgoing(st, outText)
       const deltaOut = { ...restDelta }
       if (outText !== "") deltaOut.content = outText
-      if (outCalls.length > 0 && st) {
+      if (outCalls.length > 0 && st && !dropCalls) {
         deltaOut.tool_calls = openAiToolCalls(outCalls, st.emittedCalls)
         st.emittedCalls += outCalls.length
       }
@@ -2461,7 +2519,7 @@ export function restoreTextBridgeSseStream(body, tools = null) {
 }
 
 
-export async function restoreTextBridgeResponse(res, { wantsStream = false, tools = null } = {}) {
+export async function restoreTextBridgeResponse(res, { wantsStream = false, tools = null, dropCalls = false } = {}) {
   if (!res || !res.body) return res
   const contentType = res.headers.get("content-type") ?? ""
   const looksSse =
@@ -2474,7 +2532,7 @@ export async function restoreTextBridgeResponse(res, { wantsStream = false, tool
     if (!/event-stream/i.test(headers.get("content-type") ?? "")) {
       headers.set("content-type", "text/event-stream; charset=utf-8")
     }
-    return new Response(restoreTextBridgeSseStream(res.body, tools), {
+    return new Response(restoreTextBridgeSseStream(res.body, tools, { dropCalls }), {
       status: res.status,
       statusText: res.statusText,
       headers,
@@ -2493,7 +2551,7 @@ export async function restoreTextBridgeResponse(res, { wantsStream = false, tool
   } catch {
     return res
   }
-  const restored = restoreTextBridgeCompletion(json, tools)
+  const restored = restoreTextBridgeCompletion(json, tools, { dropCalls })
   if (restored === json) return res
   const headers = new Headers(res.headers)
   headers.delete("content-length")
