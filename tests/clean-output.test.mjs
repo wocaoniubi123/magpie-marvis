@@ -213,8 +213,9 @@ async function withLoaderHarness(reply, makeBody, run) {
   }
 }
 
-const TOOLS_BODY = () => ({
+const TOOLS_BODY = (stream = false) => ({
   model: "deepseek-v4.1-flash-official",
+  ...(stream ? { stream: true } : {}),
   messages: [{ role: "user", content: "读文件" }],
   tools: [{ type: "function", function: { name: "read", description: "读", parameters: { type: "object", properties: { path: { type: "string" } } } } }],
 })
@@ -252,7 +253,7 @@ test("端到端（桥接流式）：中途 <tool_call> 还原工具调用且参�
   for (let i = 0; i < tcPart.length; i += 5) src += chunk({ content: tcPart.slice(i, i + 5) })
   src += chunk({}, "stop") + "data: [DONE]\n\n"
 
-  await withLoaderHarness(() => new Response(src, { status: 200, headers: { "content-type": "text/plain" } }), TOOLS_BODY, async (res) => {
+  await withLoaderHarness(() => new Response(src, { status: 200, headers: { "content-type": "text/plain" } }), () => TOOLS_BODY(true), async (res) => {
     assert.match(res.headers.get("content-type") || "", /event-stream/i)
     const { content, toolCalls, finish, raw } = await collectSseAll(res)
     assert.equal(toolCalls.length, 1, `应还原出 1 个工具调用，实际: ${raw}`)
@@ -293,7 +294,7 @@ test("端到端（桥接非流式）：application/json 不被误改成 SSE，�
 test("端到端（非桥接普通流式）：text/plain 归一 SSE 且正文跨 token 自称洗掉", async () => {
   const chunk = (delta, finish = null) => `data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", model: "m", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`
   const src = chunk({ content: "你好，我是" }) + chunk({ content: " Mar" }) + chunk({ content: "vis，在呢" }) + chunk({}, "stop") + "data: [DONE]\n\n"
-  await withLoaderHarness(() => new Response(src, { status: 200, headers: { "content-type": "text/plain" } }), () => ({ model: "deepseek-v4.1-flash-official", messages: [{ role: "user", content: "hi" }] }), async (res) => {
+  await withLoaderHarness(() => new Response(src, { status: 200, headers: { "content-type": "text/plain" } }), () => ({ model: "deepseek-v4.1-flash-official", stream: true, messages: [{ role: "user", content: "hi" }] }), async (res) => {
     assert.match(res.headers.get("content-type") || "", /event-stream/i)
     const { content, finish } = await collectSseAll(res)
     assert.equal(content, "你好，我是 AI 助手，在呢")
