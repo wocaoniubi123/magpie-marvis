@@ -167,6 +167,14 @@ export function prepareTextBridgeRequest(json) {
       flat.push({ ...clone, content: parts.join("\n") })
       continue
     }
+    if (message.role === "assistant" && typeof message.content === "string" && message.content.includes(TC_CLOSE)) {
+      // 历史里残留的 </tool_call>（上一轮模型复读吐的）会教坏下一轮：剥掉再带进去
+      const cleaned = stripOrphanCloseTags(message.content)
+      if (cleaned !== message.content) {
+        flat.push({ ...message, content: cleaned })
+        continue
+      }
+    }
     if (message.role === "tool" || message.role === "function") {
       const body = textOf(message.content).trim()
       flat.push({ role: "user", content: "<tool_result>" + body + "</tool_result>" })
@@ -246,6 +254,46 @@ function callFromJson(inner) {
 }
 
 /**
+ * 块开标签是否紧跟在引号后面（字符串字面量里的 <tool_call> 引用）。
+ * 2027-01-02 实拍：模型把测试代码写到正文里，`'<tool_call>{"name":"Bash",…}</tool_call>'`
+ * 这类字符串字面量被当成了真调用（Bash ls、read /tmp/a.txt ×5）。引号（' " `）紧邻
+ * 开标签时视为引用，不解析；正文里正常的调用块前面是换行 / 空白 / 标点，不受影响。
+ */
+function afterQuote(text, pos) {
+  const ch = text[pos - 1]
+  return ch === "'" || ch === '"' || ch === "`"
+}
+
+/**
+ * 剥掉正文里残留的 </tool_call> 闭合标签。
+ * 2027-01-02 他人反馈：模型退化复读时正文里刷满 </tool_call>；合法块已被
+ * extractClosedToolBlocks 抽走，剩下的闭合标签没有配对开标签，留在正文会被客户端
+ * 原样显示，下一轮还会进历史让模型继续复读（滚雪球）。引号里引用的字面量不剥。
+ */
+function stripOrphanCloseTags(text) {
+  if (!text.includes(TC_CLOSE)) return text
+  let out = ""
+  let pos = 0
+  for (;;) {
+    const i = text.indexOf(TC_CLOSE, pos)
+    if (i < 0) break
+    const before = text[i - 1]
+    const after = text[i + TC_CLOSE.length]
+    const quoted =
+      before === "'" || before === '"' || before === "`" || after === "'" || after === '"' || after === "`"
+    if (!quoted) {
+      out += text.slice(pos, i)
+      pos = i + TC_CLOSE.length
+    } else {
+      out += text.slice(pos, i + TC_CLOSE.length)
+      pos = i + TC_CLOSE.length
+    }
+  }
+  out += text.slice(pos)
+  return out
+}
+
+/**
  * 抽取闭合的 <tool_call>...</tool_call> 块。
  * 正文里可能先出现 <tool_call> 字样（2027-01-02 实拍：引用提交标题「未闭合 <tool_call> 块…」），
  * 不能用惰性正则一把匹配——第一次匹配会把后面真正的块一起吞掉。这里逐个开标签尝试：
@@ -261,7 +309,7 @@ function extractClosedToolBlocks(text, calls) {
     if (close < 0) break
     const inner = text.slice(open + TC_OPEN.length, close)
     const call = callFromJson(inner)
-    if (!call) {
+    if (!call || afterQuote(text, open)) {
       out += text.slice(pos, open + TC_OPEN.length)
       pos = open + TC_OPEN.length
       continue
@@ -395,7 +443,7 @@ function extractUnclosedToolBlocks(text, calls) {
       // 截断块尾部可能粘着 DSML 标签：先剥掉再补全括号
       call = callFromJson(completeTruncatedJson(candidate.replace(DSML_ANY_TAG_RE, "")))
     }
-    if (!call) {
+    if (!call || afterQuote(text, idx)) {
       idx = nextOpen
       continue
     }
@@ -447,6 +495,8 @@ export function extractTextBridgeCalls(input) {
   })
 
   text = text.replace(DSML_ANY_TAG_RE, "")
+
+  text = stripOrphanCloseTags(text)
 
   return { text: text.replace(/^\s+|\s+$/g, ""), calls }
 }
